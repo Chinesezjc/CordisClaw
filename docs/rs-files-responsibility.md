@@ -126,7 +126,8 @@
 | `crates/cordis-runtime/src/service/doc_registry.rs` | docs 注册与查询（含 GET 路径解析） | `DocRegistry::handle_get()` |
 | `crates/cordis-runtime/src/service/graph_registry.rs` | 已注册插件/节点图与推导 net 服务：输出 JSON 图模型与自包含 HTML 可视化；多 producer 排序稳定（P1-50）、cycle 节点 topo_level=usize::MAX（P1-51） | `GraphRegistry::render_registered_nodes_html()`、`GraphRegistry::render_registered_net_html()` |
 | `crates/cordis-runtime/src/service/html_render.rs` | HTML 转义与嵌套元素渲染 helper | `escape_html`、`text`、`raw` |
-| `crates/cordis-runtime/src/service/mod.rs` | Service 模块导出聚合 | `pub mod doc_registry/graph_registry/html_render` |
+| `crates/cordis-runtime/src/service/supervisor.rs` | startup 服务监管的纯策略与探针：端口 bind 探针、`ServiceThreads` 存活计数、grace/退避/连续失败状态机、`restart_outcome` 对插件 `ok:false` 的判定 | `ServiceSupervisorConfig`、`probe_service()`、`ServiceRecord::observe()`、`restart_outcome()` |
+| `crates/cordis-runtime/src/service/mod.rs` | Service 模块导出聚合 | `pub mod doc_registry/graph_registry/html_render/supervisor` |
 
 ## 8. Crate 根与 CLI
 
@@ -272,3 +273,9 @@ plugin-iteration pipeline, agent tools). Its test modules live in sibling
 files (`*_tests.rs`, `tests.rs`) so the production file stays navigable;
 `crates/cordis-runtime/src/iteration/` holds the iteration policy and result
 reporting as pure functions.
+
+`host/service_guard.rs` is the runtime side of startup-service supervision:
+per-node records, the probe→restart→record round, the background loop, and
+the `services` array behind `get_kernel_status`. Its policy/probe half is
+`crates/cordis-runtime/src/service/supervisor.rs` (ports, thread contracts,
+grace/backoff state machine).

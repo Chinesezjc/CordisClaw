@@ -219,7 +219,7 @@
     },
     {
       "id": "qq_fetch_messages",
-      "summary": "Fetch queued incoming QQ messages received by qq_serve. Returns all messages and drains the queue. Agent should poll this periodically.",
+      "summary": "Fetch queued incoming QQ messages received by qq_serve and drains the queue. Each message also comes back in `data.items` with the live poller's per-turn context (display, reply_target, notes carrying the turn contract, policy_enabled) so a polled turn knows where to send and must end with a tool call; `messages` keeps the old shape.",
       "input_schema": {
         "type": "object",
         "required": [
@@ -242,6 +242,41 @@
             "type": "array",
             "items": {
               "type": "object"
+            },
+            "description": "Legacy shape: the bare queued messages"
+          },
+          "data": {
+            "type": "object",
+            "properties": {
+              "items": {
+                "type": "array",
+                "description": "Same per-message context the live poller sends (built by build_envelope)",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "index": {
+                      "type": "integer",
+                      "description": "Position in this batch"
+                    },
+                    "display": {
+                      "type": "string",
+                      "description": "Rendered message, ready to use as the user turn"
+                    },
+                    "reply_target": {
+                      "type": "string",
+                      "description": "Literal target for qq_send, e.g. group:123456"
+                    },
+                    "notes": {
+                      "type": "string",
+                      "description": "Per-turn context: [reply policy: …] [reply target: …] [turn contract: …]"
+                    },
+                    "policy_enabled": {
+                      "type": "boolean",
+                      "description": "Whether this group/channel may be spoken in"
+                    }
+                  }
+                }
+              }
             }
           },
           "error": {
@@ -253,7 +288,8 @@
         }
       },
       "side_effects": [
-        "drains the message queue"
+        "drains the message queue",
+        "data.items reuses build_envelope so polled turns carry the same context as the live poller"
       ],
       "failure_modes": [],
       "node_type": "router",

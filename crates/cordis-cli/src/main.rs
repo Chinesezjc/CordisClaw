@@ -894,6 +894,17 @@ fn run_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 }
             );
         }
+        // Watch what startup just invoked. This is the in-process recovery
+        // path: a service thread that dies is re-invoked here, not by a
+        // systemd restart (which would drop every live session).
+        if host.start_service_supervisor(
+            cordis_runtime::service::supervisor::ServiceSupervisorConfig::default(),
+        ) {
+            eprintln!(
+                "[supervisor] watching {} service(s)",
+                host.service_entries().len()
+            );
+        }
     }
 
     // Use rustyline for readline-like editing: history, cursor movement, etc.
@@ -4148,7 +4159,8 @@ mod draft_tests {
 // `systemctl restart` drops every connection (QQ/Feishu) and reloads every
 // plugin; a plugin-only change only needs `reload /<plugin>`. The socket is
 // private to the invoking user (dir 0700, socket 0600, peer uid checked) and
-// accepts exactly two actions: `reload` and `status`.
+// accepts exactly three actions: `reload`, `status`, and read-only
+// `get_service_health` (startup services: listening port + live thread count).
 // ---------------------------------------------------------------------------
 
 /// Cap on a single request line: this is a control channel, not a data pipe.
@@ -4189,8 +4201,13 @@ struct ControlJob {
 }
 
 enum ControlAction {
-    Reload { plugin_path: String },
+    Reload {
+        plugin_path: String,
+    },
     Status,
+    /// Read-only service health, for operators who need to know whether a
+    /// channel listener is actually up without restarting the process.
+    ServiceHealth,
 }
 
 fn parse_control_request(line: &str) -> Result<ControlAction, String> {
@@ -4208,6 +4225,7 @@ fn parse_control_request(line: &str) -> Result<ControlAction, String> {
                 .to_string(),
         }),
         "status" => Ok(ControlAction::Status),
+        "get_service_health" => Ok(ControlAction::ServiceHealth),
         other => Err(format!("unknown action: {other}")),
     }
 }
@@ -4341,6 +4359,12 @@ fn run_control_job(host: &RuntimeHost, job: ControlJob) {
         ControlAction::Status => {
             json!({ "ok": true, "action": "status", "status": host.status() }).to_string()
         }
+        ControlAction::ServiceHealth => json!({
+            "ok": true,
+            "action": "get_service_health",
+            "services": host.service_health(),
+        })
+        .to_string(),
     };
     let _ = job.reply.send(response);
 }
@@ -4493,6 +4517,7 @@ mod control_tests {
                 let _ = match job.action {
                     ControlAction::Reload { plugin_path } => plugin_path,
                     ControlAction::Status => "status".to_string(),
+                    ControlAction::ServiceHealth => "get_service_health".to_string(),
                 };
                 let _ = job.reply.send(reply.to_string());
             }
@@ -4568,15 +4593,19 @@ mod control_tests {
     fn parse_control_request_defaults_plugin_path_to_root() {
         match parse_control_request(r#"{"action":"reload"}"#).expect("parse") {
             ControlAction::Reload { plugin_path } => assert_eq!(plugin_path, "/"),
-            ControlAction::Status => panic!("expected reload"),
+            ControlAction::Status | ControlAction::ServiceHealth => panic!("expected reload"),
         }
         match parse_control_request(r#"{"action":"reload","plugin_path":"/qq"}"#).expect("parse") {
             ControlAction::Reload { plugin_path } => assert_eq!(plugin_path, "/qq"),
-            ControlAction::Status => panic!("expected reload"),
+            ControlAction::Status | ControlAction::ServiceHealth => panic!("expected reload"),
         }
         assert!(matches!(
             parse_control_request(r#"{"action":"status"}"#).expect("parse"),
             ControlAction::Status
+        ));
+        assert!(matches!(
+            parse_control_request(r#"{"action":"get_service_health"}"#).expect("parse"),
+            ControlAction::ServiceHealth
         ));
     }
 

@@ -50,6 +50,21 @@ pub fn is_plugin_library_held(plugin_path: &str) -> bool {
     held_libraries_lock().contains_key(plugin_path)
 }
 
+/// Live service threads reported by `plugin_path`, when it exports the SDK
+/// thread contract.
+///
+/// `None` means "this plugin does not declare `ServiceThreads`" — which is not
+/// the same as zero live threads. The service supervisor treats the two
+/// differently: only a declared contract can prove a service thread died, so
+/// an undeclared plugin is never restarted on that evidence alone.
+pub fn live_service_threads(plugin_path: &str) -> Option<u64> {
+    let libraries = held_libraries_lock();
+    let contract = libraries
+        .get(plugin_path)
+        .and_then(|dylib| dylib.thread_contract());
+    contract.map(|contract| contract.live())
+}
+
 /// Keep `dylib` mapped under `plugin_path`, replacing a previous handle.
 ///
 /// Same-image replacements release the old `dlopen` reference: the new handle

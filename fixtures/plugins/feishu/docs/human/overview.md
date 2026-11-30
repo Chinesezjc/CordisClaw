@@ -42,6 +42,8 @@ agent 的最终输出必须是恰好一个 JSON 对象:回话用 `{"action":"res
 
 和 `qq` 插件一致:每条 envelope 都带一个 `notes` 字段,把同一份约定在每个轮次里重述一遍(含 `respond` / `suspend` / `只写正文` / `no_tool_call` 字样)。`notes` 是**每轮一次的上下文提示**,只进上下文,不进 `display`(display 是历史正文),也不会出现在 envelope 的其它字段里,所以不会污染会话历史;session-start 的 `system_hint` 原样保留,两层是叠加关系。
 
+`notes` 里还专门点明了**推脱/交还问题**这一类:模型常说“这不该我答”,于是把问题丢回去(`我又不在学校，问他们呗`、`这得问他`、`我不清楚`)。这类句子以前读起来像“不在契约之内”,模型就直接以裸正文收尾,runtime 判 `no_tool_call` 把整轮丢掉。现在契约写明**收尾只有两种**——`respond` 或 `suspend`,没有第三种:推回对方、顺口评一句、声明自己不掺和,照样算发言,那句 `我又不在学校，问他们呗` 也要原样放进 `respond` 的 `message` 里;真不想出声就直接 `suspend`。
+
 ## 消息路由
 
 runtime 是协议无关的:poller 发的 envelope 带 `source_plugin=feishu`/`reply_node=feishu_send`/`session_key=feishu:chat:<id>`/`reply_target`/`reply_to`,runtime inbox 按 session_key 分 session,agent `respond` 时自动回调 `feishu_send`。见 `docs/architecture/status-and-open-items.md` 消息路由解耦一节。

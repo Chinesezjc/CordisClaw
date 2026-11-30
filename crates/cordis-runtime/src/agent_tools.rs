@@ -297,8 +297,10 @@ impl AgentToolHost for RuntimeHost {
         }))
     }
 
+    /// Host-level, not `kernel().status()`: only the host owns the service
+    /// supervisor, and `services` must be part of what the agent sees.
     fn agent_kernel_status(&self) -> Result<Value, RuntimeError> {
-        to_json_value("kernel status", self.kernel().status())
+        to_json_value("kernel status", self.kernel_status())
     }
 
     fn agent_kernel_issues(&self) -> Result<Value, RuntimeError> {

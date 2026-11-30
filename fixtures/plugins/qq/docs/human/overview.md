@@ -41,6 +41,41 @@ Send `{"node_id":"qq_ws_serve","action":"stop"}` to stop the server and release 
 Fetch queued incoming messages. The agent polls this node to check for new messages.
 Returns all queued messages and drains the queue.
 
+`messages` keeps its old shape (the bare `IncomingMessage` list, byte-for-byte
+unchanged for existing callers), and **every** message also comes back in
+`data.items` with the same per-turn context the live poller sends — the items are
+built by the very same `build_envelope` that `start_agent_poller` uses, so the
+two paths cannot drift:
+
+```json
+{
+  "node_id": "qq_fetch_messages",
+  "data": {
+    "items": [
+      {
+        "index": 0,
+        "display": "[QQ group from 123456 (user 789 msg=1)]: hello",
+        "reply_target": "group:123456",
+        "notes": "[reply policy: …] [reply target: group:123456] [now: 11-29 11:02] [turn contract: …]",
+        "policy_enabled": false
+      }
+    ]
+  },
+  "messages": [{ "message_type": "group", "sender_id": "123456", "message": "hello", "…": "…" }]
+}
+```
+
+**为什么要有它**：裸消息只有正文和发送者。模型拿不到字面量 `reply_target`，
+就照消息头的裸 uid 抄 `target`，`qq_send` 直接报 `invalid target '…'`；也拿不到
+「这一轮必须以工具调用收尾」的契约，于是把一句吐槽写成正文交上去——runtime 判
+`no_tool_call`，整轮丢弃，群里一个字也看不到。`notes` 正是每轮都在场、又不写进
+history 的那个槽位：`[reply policy: …]` + `[reply target: …]` +
+`[now: MM-DD HH:MM]`（本地时间，回答"现在几点 / 这条几点发的"用）+
+`[turn contract: …]`（含可照抄的 `qq_send` / `suspend` 调用形状，点名事实回答
+也必须走 message，并写明只写正文不会被转发、也不会补发）。`display` 是可直接当
+用户消息用的渲染结果，
+`policy_enabled` 是渠道侧的机器事实（本群是否允许发言）。
+
 ### `qq_send`
 Send a message to a QQ group or private chat.
 
@@ -242,9 +277,42 @@ prefix cache 行为不变。事件里缺 `self_id`（非标准 adapter）时不�
 每条消息首行 `[reply policy: <enabled|disabled> — <text>]`，写过记忆的群再加一条
 `[group memory: <N> 字已保存, …]` 指针（正文由模型自己调 `qq_get_group_memory` 读，
 不随每条消息下发）。末尾还会附上本轮的工具契约（必须调 `qq_send` 或 `suspend` 收尾），
-契约里带**可照抄的调用形状** `{"node_id":"qq_send","target":"<reply target>","message":"<你要说的话>"}`
+契约里带**可照抄的调用形状** `{"node_id":"qq_send","target":"group:123456","message":"<你要说的话>"}`
+——那个 target 是**字面量** `group:<群号>` / `private:<QQ号>`（就是 `data.items[].reply_target`
+的那个值），不是 `<上面的 reply target>` 这类占位符：写占位符，模型只能原样抄去调 `qq_send`，
+换回 `expected 'group:<id>' or 'private:<id>'`，一次失败的发送白烧一轮，而发不出去正是把它推回
+裸正文、整轮判 `no_tool_call` 的那条路。
 （不说话 / 不许发言 / 被禁言用 `{"node_id":"suspend"}` 收尾），并写明只写正文时运行时不转发、
 不补发，整轮按 `no_tool_call` 丢弃。长会话（卡片离生成点几百轮）靠这一段才记得住参数名。
+
+契约之前还有一条 `[now: MM-DD HH:MM]`（本地时间，`format_sent_at(now_ms())` 生成）：
+消息头里的时间是**那条消息**的发送时间，从来没有"现在几点"。所以"这条几点发的 / 现在几点 /
+是谁说的 / 消息 id 是多少"这类事实题以前只能靠猜——线上第 68 轮模型猜成"现在系统时间差不多
+北京时间11点"，然后把答案写成正文、一次工具都没调，整轮按 `no_tool_call` 丢弃。现在这些事实
+都有出处：发送时间在消息头、`now` 在 notes、发言人名字与 `msg=<id>` 也在消息头；答案照样算
+发言，必须走 `qq_send` 的 message（契约里点名了这一类）。`now` 排在契约**之前**，契约仍然是
+notes 的最后一段，且契约里没有 `[`。
+
+还有一类更隐蔽的 `no_tool_call`：模型判断"这条不该我答"时，把这个**判断本身**写成了
+旁白（"我在""我插不上嘴""你们聊你们的""我只是在旁听"）。旁白也是正文——运行时一样
+不转发、也不会补发，整轮同样按 `no_tool_call` 丢弃；失败样例的原句就是
+`我在啊，就是你们聊跑刀吃包我插不上嘴`。所以契约点名"沉默就直接 suspend，不要写旁白"：
+该沉默的那一轮，收尾动作是 `{"node_id":"suspend"}`，不是一句解释自己为什么没出声的正文。
+
+和旁白同源的还有一类**推脱 / 交还问题**：模型判断"这不该我答"，于是把这句话本身当成结论交上去，
+原句比如 `我又不在学校，问他们呗`。它看着像"我没说话"，其实已经发言了——运行时一样不转发、不补发，
+整轮同样按 `no_tool_call` 丢弃。以前契约只枚举了旁白、一行玩笑、事实回答这几类，从没说过收尾**只有两种**，
+所以模型以为还有第三种"把问题推回去"的收尾方式。现在契约里写明：收尾只有两种，`qq_send` 或 `suspend`，
+没有第三种——把问题推回给对方、顺口评一句、声明自己不掺和（"这得问他""我不清楚"）一样算发言，照样要
+放进 `qq_send` 的 message；不想出声就直接 suspend。
+
+还有一类和推脱同源、但更隐蔽的 `no_tool_call`：**对别人那条消息本身的反应**——附和、共鸣、
+评价它说得太少（"我也想知道""扔俩字就没下文了""同问""是啊"）。这类最容易被漏掉，
+因为它读起来像"我没在跟谁说话"：话不是对着我说的，也没人要求我答什么，于是模型就以为
+"那就不用发消息"——可这句话本来就是对群里说的。跟旁白、推脱一样，运行时不会转发、
+也不会补发，整轮照样按 `no_tool_call` 丢弃。失败样例的原句就是
+`我也想知道，扔俩字就没下文了`。所以契约现在把这一类单独点名：反应也是发言，
+照样要放进 `qq_send` 的 message；不想出声就直接 suspend。
 
 ## 沉默不是默认
 

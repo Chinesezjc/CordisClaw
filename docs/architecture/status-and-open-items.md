@@ -2,7 +2,7 @@
 
 ## 1. 判定口径
 
-- 本文基于当前仓库现状整理，最近更新：2026-11-27。
+- 本文基于当前仓库现状整理，最近更新：2026-11-30。
 - 历史规划蓝图已经吸收进 [design-blueprint.md](./design-blueprint.md)，因此本文结论来自三类证据的交叉比对：
   - 设计蓝图：[design-blueprint.md](./design-blueprint.md)
   - 架构文档：[system-overview.md](./system-overview.md)、[contracts-and-loading.md](./contracts-and-loading.md)、[runtime-semantics.md](./runtime-semantics.md)、[maintenance-guide.md](./maintenance-guide.md)
@@ -25,7 +25,7 @@
 | QQ 入站传输 | 已完成 | HTTP webhook（`qq_serve`）+ WebSocket 服务器（`qq_ws_serve` Task 节点，接收线上 Napcat ws 端口的 OneBot v11 事件，优雅停机）；出站走 HTTP API |
 | QQ 回复门控 / 群角色 / 死信治理 | 已完成 | 门控外置为 `data/qq_reply_policies.json`（`enabled` 布尔开关；默认 false = 只读）并逐条下发 `[reply policy: <enabled|disabled> — …]`；禁用群入站只写 history、不调模型（5.2.58）；`qq_get/set_reply_policy` 改规则不用重编插件；`qq_get_group_roles` 直接给出群主/管理员；spill 7 天 TTL + 归档、失败出口限流提示（5.2.40） |
 | Agent 安全加固 | 已完成 | secret 不可见（token 不进入 prompt）、移除 `run_command`、敏感路径黑名单、工具防火墙（`agent_accessible`）、按群隔离 session、`build_plugins` 白名单命令、工具失败自动告警 |
-| Service 生命周期 | 部分完成 | `Service` trait + `ServiceRegistry` + `NodeType::Task` 已实现；plugin load 时自动 start 尚未接入 |
+| Service 生命周期 | 部分完成 | `Service` trait + `ServiceRegistry` + `NodeType::Task` 已实现；startup invoke 的服务已有**进程内监管**（端口 + 线程契约，见 3.45）；plugin load 时自动 start 尚未接入 |
 | 插件封装形态蓝图 | 部分完成 | `dylib` + JSON artifact + process 已落地；`cdylib` / `WASM` 未实现 |
 | 更真实的运行入口与服务化边界 | 部分完成 | `RuntimeHost`、`serve` REPL、agent chat、shell console 可用；尚未稳定化为外部服务边界 |
 | YAML 配置入口 | 已完成 | runtime / kernel / llm_api / plugins 配置模型完整 |
@@ -1284,6 +1284,71 @@ reload 时正常释放。qq / feishu / llm_openai 已迁移；其它内置插件
 默认（不声明许可，保留映射）。
 
 
+### 3.45 服务线程死亡后的进程内自愈：端口 + 线程契约监管（2026-11-30）
+
+**事故**：`cordisclaw` 进程活了 3 天、`systemctl is-active` 始终 active，但 `qq_serve`（8099）和
+`qq_ws_serve`（8002）的监听端口早就没了。NapCat 往空端口推了 2.5 天事件，一条没送到；进程
+自认为健康，因为没有任何代码检查服务是否还在。用户明确禁止用 systemd 重启恢复：重启会丢掉
+691 个会话的运行时状态，且 crash loop 曾重启 2613 次。
+
+**修法**：`crates/cordis-runtime/src/service/supervisor.rs`（纯策略 + 探针）与
+`crates/cordis-runtime/src/host/service_guard.rs`（记录、后台循环、状态出口）。CLI 在跑完
+`fixtures/startup_invoke.json` 后调用 `RuntimeHost::start_service_supervisor`，对每个被 startup
+invoke 过的节点建立一条 `ServiceRecord`（fqn、启动时间、最后健康时间、重启次数、连续失败数、
+last_error、下次检查时间）。
+
+健康判据**两条都实现、有证据就都应用**：
+
+1. **监听端口**：payload 里声明的 `port`（递归查找，兼容 `{"payload":{"port":…}}` 包装）必须仍
+   有人 LISTEN。探针是 `TcpListener::bind(("0.0.0.0", port))`：成功 = 没人监听 = unhealthy，
+   `AddrInUse` = healthy；不用外部命令、不读 `/proc`。只有 `AddrInUse` 算存活，权限错误不会
+   被误判成"有人在听"。
+2. **ServiceThreads 契约**：插件若导出 `_cordis_live_service_threads`，`live() > 0` 才算健康。
+   `None`（没声明契约）不等于 0——只有在能证明线程死亡时才据此重启，避免误杀。
+   没有端口也没有契约的节点一律视为健康：supervisor 只根据证据行动。
+
+发现不健康 → 在同进程 `invoke` 同一节点，打印
+`service <fqn> unhealthy -> restarting (attempt N)`；重启后至少等 `restart_grace_ms` 再判定，
+一次故障不会在连续 tick 里烧光重启预算。连续 3 次重启仍不健康 → `failing`，`last_error` 变成
+`failing after 3 restart attempts: <原因>`，之后只按 `failing_retry_ms`（默认 5 分钟）探测，
+不再高频重启；期间若恢复健康则清零并退出 failing。**进程在任何路径都不会因服务失败而退出**：
+`run_startup_invocation` 失败只记日志，supervisor 的 restart 失败只记 `last_error`，没有
+`process::exit`。
+
+**可观测性**：`get_kernel_status` 新增 `services: [{fqn, healthy, restarts, last_restart_ms,
+last_error}]`。`RuntimeHost::service_health()` 在**读取时重新探针**，所以两次 loop tick 之间
+问状态也不会把死端口报成 healthy。控制 socket 新增只读 `{"action":"get_service_health"}`，
+返回同样的数组。
+
+**避免误杀**：只监管 startup invoke 过的节点；只在证据成立时判定；重启后有 grace；failing 后
+退避；`None` 契约不当作 0。qq 插件侧同时修了"幂等"的判据——原来只看 `SERVER_RUNNING` 布尔
+（线程死了也还是 true），现在同时看 accept 线程 `is_finished()` 和端口是否还能 bind，并用
+`SERVER_GENERATION` 让丢失 socket 的旧循环退出；`qq_serve`/`qq_ws_serve` 因此能被 supervisor
+真正拉起来，而不是回一个假的 "listening"。
+
+**测试**：
+- `service::supervisor::tests`（9 个单测）：`declared_port` 嵌套/数组/非 u16/junk、端口探针
+  正反、两条判据的四种组合、grace 内不动作、3 次后 failing 且退避、失败重启计数、
+  `restart_outcome` 对 `ok:false`/缺字段/非 JSON/Err 的判定。
+- `tests/service_supervisor.rs`（集成，现场编译 `suicide` 插件）：
+  `supervisor_restarts_a_suicide_service_and_reports_unhealthy_qq`（线程起完即退 → supervisor
+  在 10s 内重新 invoke，进程仍可回答 status/快照仍在；`services` 字段形状逐键断言；死端口上的
+  `qq::qq_serve` 读 unhealthy）；
+  `supervisor_marks_a_service_failing_after_three_restarts`（3 次失败 → failing，200ms 窗口
+  内 restarts 不再增长；未注册插件的 restart 错误被记录成 `restart failed:` 而不是退出）。
+- `fixtures/plugins/qq` 的 `serve_tests::qq_serve_restarts_after_thread_dies_and_stays_idempotent`：
+  线程死而 flag 仍 true 时重新 invoke 必须重新 bind；健康时重复 start 不换线程。
+
+**实机验证（2026-11-30，部署后）**：SIGTERM 优雅停机写入 `data/memory/shutdown.json`，重启后
+`[crash-recovery] recovered 692 session(s)`（`data/sessions/*.json` 693 个文件 = 692 个会话 +
+`index.json`），随后 `[supervisor] watching 3 service(s)`。用 `ss -K -t -l sport = :8099`
+销毁监听 socket（进程与线程都不杀）→ 2 秒内 `ss` 无 8099；supervisor 打印
+`service qq::qq_serve unhealthy -> restarting (attempt 1)` 并重新 bind（fd 3 → fd 9）；
+25 秒后 `ss` 重新有 8099，`systemctl is-active` 仍 active，`MainPID` 前后都是 3158309。
+对 8002 重复同一实验，`qq::qq_ws_serve` 同样被救回，8099 未受影响，PID 不变。
+控制 socket `{"action":"get_service_health"}` 返回 `qq::qq_serve healthy=true restarts=1
+last_error="port 8099 is not listening"`，三个服务全部 healthy。
+
 ## 4. 部分完成
 
 ### 4.1 Execution engine 有正式入口，数据面验证不足
@@ -1318,6 +1383,7 @@ reload 时正常释放。qq / feishu / llm_openai 已迁移；其它内置插件
 `Service` trait + `ServiceRegistry` + `NodeType::Task` 已实现。
 - ✅ 插件加载时自动检测 Task 节点（`NodeRegistry::task_node_fqns()`）并输出诊断日志
 - ✅ 插件 reload 时自动停止被移除/变更插件的 services（`reload_internal()` 中调用 `stop_plugin_services()`）
+- ✅ startup invoke 的服务由 `RuntimeHost` 的进程内 supervisor 持续监管：端口失联或服务线程归零就在原进程里重新 invoke，连续 3 次失败标记 failing 并退避（见 3.45）。
 - ⬜ plugin boot 时自动 `start_service()` 仍需外部 service factory 注册机制；当前可通过 `host.start_service()` 手动启动。
 
 ### 4.3 插件封装形态只落地了蓝图的一部分

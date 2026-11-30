@@ -27,6 +27,8 @@ use cordis_runtime::core::error::RuntimeError;
 use cordis_runtime::core::models::{
     AbiFingerprint, ArtifactKind, PluginDocs, PluginExecution, PluginUnavailableReason,
 };
+use cordis_runtime::host::{RuntimeHost, StartupInvocation};
+use cordis_runtime::plugin::artifact::sha256_file;
 use cordis_runtime::plugin::dynamic::{
     last_retention_diagnostic_for, released_dylib_count, retained_dylib_count,
     retention_diagnostic, LoadedDylibApi,
@@ -36,8 +38,13 @@ use cordis_runtime::plugin::invoke::{
     unload_plugin_library_with_timeout, PluginInvoker,
 };
 use cordis_runtime::plugin::registry::PluginRegistry;
+use cordis_runtime::service::supervisor::ServiceSupervisorConfig;
+use serde_json::{json, Value};
 use std::collections::BTreeSet;
+use std::net::TcpListener;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 fn artifacts_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -1496,4 +1503,393 @@ fn a_legacy_dylib_without_the_thread_contract_is_retained_with_a_diagnostic() {
     assert_eq!(written.as_deref(), Some("legacy-thread-ran"));
 
     std::env::remove_var("COV_LEGACY_THREAD_OUT");
+}
+
+/// A service plugin whose Task node starts an immediately-exiting thread. It
+/// writes one line per start to the path in its payload, so the test can count
+/// re-invocations from outside the plugin.
+const SUICIDE_LIB_RS: &str = r##"//! suicide — a Task service whose thread exits the moment it starts.
+
+use cordis_plugin_sdk::service_threads::ServiceThreads;
+use cordis_plugin_sdk::{
+    export_plugin_api, json_response, plugin_docs, task_node_doc, AbiFingerprint, PluginRequest,
+    PluginResponse,
+};
+use serde_json::{json, Value};
+
+fn api_handle(request: PluginRequest) -> PluginResponse {
+    let value: Value = serde_json::from_str(&request.payload).unwrap_or(Value::Null);
+    if let Some(path) = value.get("marker").and_then(Value::as_str) {
+        let path = path.to_string();
+        // Registered with ServiceThreads, so the runtime can observe that it
+        // died (`_cordis_live_service_threads() == 0`). The thread writes its
+        // marker then returns immediately: a service that "started" and is
+        // already gone, which is precisely what the supervisor must catch.
+        let _ticket = ServiceThreads::spawn("suicide.service", move || {
+            use std::io::Write;
+            if let Ok(mut file) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&path)
+            {
+                let _ = writeln!(file, "started");
+            }
+        });
+    }
+    json_response(&json!({ "ok": true }))
+}
+
+fn docs_value() -> cordis_plugin_sdk::PluginDocs {
+    plugin_docs(
+        "suicide",
+        "suicide",
+        "0.1.0",
+        None,
+        vec![task_node_doc(
+            "suicide_serve",
+            "A task service whose background thread exits immediately.",
+            json!({ "type": "object" }),
+            json!({ "type": "object" }),
+            &[],
+            &[],
+        )],
+        None,
+    )
+}
+
+fn abi_fingerprint_value() -> AbiFingerprint {
+    AbiFingerprint::current_build("crate_suicide_v1", "api_v2")
+}
+
+export_plugin_api! {
+    abi_fingerprint = abi_fingerprint_value(),
+    docs = docs_value(),
+    handle = api_handle,
+}
+
+cordis_plugin_sdk::allow_plugin_unload!();
+"##;
+
+/// Build the suicide plugin once per test process. The shared helper in this
+/// file writes a manifest whose fingerprint is `crate_suicide_v1`, matching
+/// `abi_fingerprint_value` below.
+fn suicide_dylib() -> Option<&'static (tempfile::TempDir, PathBuf)> {
+    static BUILD: OnceLock<Option<(tempfile::TempDir, PathBuf)>> = OnceLock::new();
+    BUILD
+        .get_or_init(|| build_plugin_dylib("suicide", SUICIDE_LIB_RS))
+        .as_ref()
+}
+
+/// Write a one-plugin artifact index whose cached docs/fingerprint come from
+/// the dylib itself, so the loader's drift check is a no-op.
+fn write_fixture_root(root: &Path, dylib: &Path) {
+    std::fs::create_dir_all(root.join("artifacts")).expect("artifacts dir");
+    std::fs::create_dir_all(root.join("plugins")).expect("plugins dir");
+    let mut library = LoadedDylibApi::open(dylib).expect("open built dylib");
+    let fingerprint: Value =
+        serde_json::from_str(&(library.api().abi_fingerprint)().payload).expect("fingerprint");
+    let docs: Value = serde_json::from_str(&(library.api().docs)().payload).expect("docs");
+    library.release_on_drop();
+    drop(library);
+    let sha256 = sha256_file(dylib).expect("hash dylib");
+    let generated_at = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs().to_string())
+        .unwrap_or_else(|_| "0".to_string());
+    let index = json!({
+        "schema_version": 2,
+        "generated_at": generated_at,
+        "topo_order": ["suicide"],
+        "entries": [{
+            "plugin_path": "suicide",
+            "version": "0.1.0",
+            "abi_fingerprint": fingerprint,
+            "artifact_path": dylib.display().to_string(),
+            "sha256": sha256,
+            "built_at": "0",
+            "parent": null,
+            "required": true,
+            "grants_from_parent": [],
+            "docs": docs,
+            "exports": [],
+            "execution": null,
+            "artifact_kind": "dylib",
+            "build_fingerprint": "",
+            "input_probe": { "files": [] },
+            "local_path_deps": []
+        }]
+    });
+    std::fs::write(
+        root.join("artifacts/index.json"),
+        serde_json::to_string_pretty(&index).expect("serialize index"),
+    )
+    .expect("write index");
+}
+
+fn free_port() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral");
+    let port = listener.local_addr().expect("local addr").port();
+    drop(listener);
+    port
+}
+
+fn started_count(marker: &Path) -> usize {
+    std::fs::read_to_string(marker)
+        .map(|text| text.lines().filter(|line| *line == "started").count())
+        .unwrap_or(0)
+}
+
+fn wait_until(what: &str, timeout: Duration, mut condition: impl FnMut() -> bool) {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if condition() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    panic!("timed out waiting for {what}");
+}
+
+fn fast_config(max_consecutive_failures: u32, failing_retry_ms: u64) -> ServiceSupervisorConfig {
+    ServiceSupervisorConfig {
+        check_interval_ms: 40,
+        restart_grace_ms: 40,
+        failing_retry_ms,
+        max_consecutive_failures,
+    }
+}
+
+fn health_for<'a>(
+    services: &'a [cordis_runtime::service::supervisor::ServiceHealthStatus],
+    fqn: &str,
+) -> &'a cordis_runtime::service::supervisor::ServiceHealthStatus {
+    services
+        .iter()
+        .find(|service| service.fqn == fqn)
+        .unwrap_or_else(|| panic!("no service {fqn} in {services:?}"))
+}
+
+/// A service thread that dies right after starting must be re-invoked by the
+/// supervisor, while the process stays usable. Also asserts the `services`
+/// status shape and that a `qq_serve` whose port is closed reads unhealthy.
+#[test]
+#[serial_test::serial]
+fn supervisor_restarts_a_suicide_service_and_reports_unhealthy_qq() {
+    let Some((_temp, dylib)) = suicide_dylib() else {
+        return;
+    };
+    let fixtures = tempfile::tempdir().expect("fixtures root");
+    write_fixture_root(fixtures.path(), dylib);
+
+    let marker = fixtures.path().join("starts.log");
+    let host = Arc::new(RuntimeHost::boot(fixtures.path()).expect("boot host"));
+    let invocation = StartupInvocation {
+        plugin_path: "suicide".to_string(),
+        node_id: "suicide_serve".to_string(),
+        payload: json!({ "marker": marker }).to_string(),
+    };
+    host.set_startup_invocations(vec![invocation.clone()]);
+
+    // Start it once by hand, exactly as `run_serve` does at boot.
+    let response = host
+        .invoke(
+            &invocation.plugin_path,
+            &invocation.node_id,
+            invocation.payload.clone(),
+        )
+        .expect("initial service invoke");
+    assert!(response.payload.contains("\"ok\":true"));
+    wait_until(
+        "the suicide thread to start",
+        Duration::from_secs(5),
+        || started_count(&marker) >= 1,
+    );
+
+    // The supervisor gets an unhealthy service (its thread is already gone)
+    // and must restart it in-process.
+    assert!(host.start_service_supervisor(fast_config(100, 1_000)));
+    assert!(
+        !host.start_service_supervisor(fast_config(100, 1_000)),
+        "starting twice must not create a second loop"
+    );
+    wait_until(
+        "the supervisor to restart the suicide service",
+        Duration::from_secs(10),
+        || {
+            started_count(&marker) >= 2
+                && host
+                    .service_health()
+                    .iter()
+                    .any(|service| service.restarts >= 1)
+        },
+    );
+
+    let health = host.service_health();
+    assert_eq!(health.len(), 1);
+    assert_eq!(health[0].fqn, "suicide::suicide_serve");
+    assert!(!health[0].healthy, "a dead service thread is unhealthy");
+    assert!(health[0].restarts >= 1);
+    assert!(health[0].last_restart_ms.is_some());
+    assert!(health[0].last_error.is_some());
+
+    // The process is still a working runtime, not a zombie: the snapshot is
+    // intact and the host still answers status.
+    assert!(!host.status().current_snapshot_id.is_empty());
+    assert!(
+        host.current_snapshot()
+            .plugin_registry()
+            .iter()
+            .any(|(plugin_path, _)| plugin_path == "suicide"),
+        "the plugin is still loaded after the service died"
+    );
+
+    // `get_kernel_status` carries the services array with exactly the
+    // documented shape.
+    let value = serde_json::to_value(host.kernel_status()).expect("serialize kernel status");
+    let services = value["services"].as_array().expect("services array");
+    assert_eq!(services.len(), 1);
+    let keys: BTreeSet<String> = services[0]
+        .as_object()
+        .expect("service object")
+        .keys()
+        .cloned()
+        .collect();
+    let expected: BTreeSet<String> = [
+        "fqn",
+        "healthy",
+        "restarts",
+        "last_restart_ms",
+        "last_error",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+    assert_eq!(keys, expected, "service status shape: {}", services[0]);
+
+    // Stop the loop before changing what it watches.
+    host.stop_service_supervisor();
+
+    // The incident's exact symptom: `qq_serve` has no listener. Health must say
+    // unhealthy, without inventing a restart that never happened.
+    let dead_port = free_port();
+    host.set_startup_invocations(vec![StartupInvocation {
+        plugin_path: "qq".to_string(),
+        node_id: "qq_serve".to_string(),
+        payload: json!({ "payload": { "port": dead_port } }).to_string(),
+    }]);
+    let status = host.kernel_status();
+    assert_eq!(status.services.len(), 1);
+    assert_eq!(status.services[0].fqn, "qq::qq_serve");
+    assert!(
+        !status.services[0].healthy,
+        "closed port {dead_port} must read unhealthy"
+    );
+    assert_eq!(status.services[0].restarts, 0);
+    host.stop_service_supervisor();
+}
+
+/// Three failed restarts mark the service failing; after that it is probed only
+/// at the slow cadence instead of being restarted on every tick.
+#[test]
+#[serial_test::serial]
+fn supervisor_marks_a_service_failing_after_three_restarts() {
+    let Some((_temp, dylib)) = suicide_dylib() else {
+        return;
+    };
+    let fixtures = tempfile::tempdir().expect("fixtures root");
+    write_fixture_root(fixtures.path(), dylib);
+    let marker = fixtures.path().join("starts.log");
+    let ghost_port = free_port();
+    let host = Arc::new(RuntimeHost::boot(fixtures.path()).expect("boot host"));
+    let suicide = StartupInvocation {
+        plugin_path: "suicide".to_string(),
+        node_id: "suicide_serve".to_string(),
+        payload: json!({ "marker": marker }).to_string(),
+    };
+    // A startup entry for a plugin that is not registered: re-invoking it
+    // returns an error, which must count as one failed restart (not a panic and
+    // not a process exit).
+    let ghost = StartupInvocation {
+        plugin_path: "ghost".to_string(),
+        node_id: "ghost_serve".to_string(),
+        payload: json!({ "payload": { "port": ghost_port } }).to_string(),
+    };
+    host.set_startup_invocations(vec![suicide.clone(), ghost.clone()]);
+
+    host.invoke(
+        &suicide.plugin_path,
+        &suicide.node_id,
+        suicide.payload.clone(),
+    )
+    .expect("initial service invoke");
+    wait_until(
+        "the suicide thread to start",
+        Duration::from_secs(5),
+        || started_count(&marker) >= 1,
+    );
+
+    // One manual round first, with a long grace, so the ghost's failed
+    // re-invocation is observable before later probes overwrite `last_error`.
+    host.supervise_services_once(ServiceSupervisorConfig {
+        check_interval_ms: 40,
+        restart_grace_ms: 10_000,
+        failing_retry_ms: 10_000,
+        max_consecutive_failures: 3,
+    });
+    {
+        let services = host.service_health();
+        let ghost_health = health_for(&services, "ghost::ghost_serve");
+        assert_eq!(ghost_health.restarts, 1);
+        assert!(
+            ghost_health
+                .last_error
+                .as_deref()
+                .is_some_and(|error| error.starts_with("restart failed:")),
+            "ghost last_error: {:?}",
+            ghost_health.last_error
+        );
+    }
+    // Rebuild the records so the background loop starts from a clean clock.
+    host.set_startup_invocations(vec![suicide, ghost]);
+
+    // 1s backoff while failing, so a 200ms observation window cannot contain
+    // another restart.
+    assert!(host.start_service_supervisor(fast_config(3, 1_000)));
+
+    wait_until("three failed restarts", Duration::from_secs(10), || {
+        let services = host.service_health();
+        health_for(&services, "suicide::suicide_serve").restarts >= 3
+            && health_for(&services, "suicide::suicide_serve")
+                .last_error
+                .as_deref()
+                .is_some_and(|error| error.contains("failing after 3 restart attempts"))
+    });
+    {
+        let services = host.service_health();
+        let suicide_health = health_for(&services, "suicide::suicide_serve");
+        assert!(!suicide_health.healthy);
+        assert_eq!(suicide_health.restarts, 3);
+        assert!(
+            suicide_health
+                .last_error
+                .as_deref()
+                .is_some_and(|error| error.contains("failing after 3 restart attempts")),
+            "last_error: {:?}",
+            suicide_health.last_error
+        );
+        let ghost_health = health_for(&services, "ghost::ghost_serve");
+        assert!(!ghost_health.healthy);
+        assert_eq!(ghost_health.restarts, 3);
+    }
+
+    // Wait less than the failing backoff and prove no hot retry happened.
+    let before = health_for(&host.service_health(), "suicide::suicide_serve").restarts;
+    std::thread::sleep(Duration::from_millis(200));
+    let after = health_for(&host.service_health(), "suicide::suicide_serve").restarts;
+    assert_eq!(
+        after, before,
+        "a failing service must not be restarted on every probe tick"
+    );
+
+    host.stop_service_supervisor();
 }

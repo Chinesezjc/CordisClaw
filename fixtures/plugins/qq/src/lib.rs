@@ -189,10 +189,20 @@ const PENDING_REQUEST_CAP: usize = 32;
 /// Server running flag.
 static SERVER_RUNNING: Mutex<bool> = Mutex::new(false);
 
+/// Generation of the HTTP accept loop. `qq_serve` is idempotent, but a dead
+/// thread lying behind a `true` flag must still be restartable; bumping this
+/// retires any surviving loop whose socket disappeared underneath it.
+static SERVER_GENERATION: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
 static SERVER_SHUTDOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// Ticket for the HTTP accept thread. Registered with the SDK so the runtime
 /// can join it before unloading `qq.so` (see `ServiceThreads`).
 static EVENT_LOOP_TICKET: Mutex<Option<ThreadTicket>> = Mutex::new(None);
+
+/// Serialises the two lifecycle tests that share the poller + server statics.
+#[cfg(test)]
+static LIFECYCLE_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 /// WebSocket reverse-connection server state (Napcat connects here as a WS
 /// client). Kept separate from the HTTP server's SERVER_SHUTDOWN /
@@ -204,6 +214,9 @@ static WS_SERVER_SHUTDOWN: std::sync::atomic::AtomicBool =
 static WS_SERVER_TICKET: Mutex<Option<ThreadTicket>> = Mutex::new(None);
 /// WebSocket server running flag — makes repeated qq_ws_serve start idempotent.
 static WS_SERVER_RUNNING: Mutex<bool> = Mutex::new(false);
+/// Generation of the WebSocket accept loop (see `SERVER_GENERATION`).
+static WS_SERVER_GENERATION: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
 
 /// Stored agent session ID for message routing.
 static AGENT_SESSION_ID: Mutex<Option<String>> = Mutex::new(None);
@@ -918,6 +931,21 @@ fn stop_qq_serve() {
     SERVER_SHUTDOWN.store(false, Ordering::SeqCst);
 }
 
+/// Whether the HTTP accept thread is still running.
+///
+/// A poisoned lock is treated as dead: a service that cannot prove liveness
+/// must be restarted rather than reported healthy.
+fn http_thread_alive() -> bool {
+    EVENT_LOOP_TICKET
+        .lock()
+        .map(|guard| {
+            guard
+                .as_ref()
+                .is_some_and(|ticket| !ticket.is_finished())
+        })
+        .unwrap_or(false)
+}
+
 /// One parsed HTTP/1.1 request from the OneBot webhook.
 ///
 /// The server is hand-rolled instead of `tiny_http::Server`: tiny_http starts
@@ -1106,15 +1134,19 @@ fn handle_http_request(stream: &mut std::net::TcpStream) {
     }
 }
 
-fn run_event_loop(listener: std::net::TcpListener) {
+fn run_event_loop(listener: std::net::TcpListener, generation: u64) {
     // Non-blocking accept + 500 ms sleeps: the loop checks the shutdown flags
     // every tick, so `join` does not have to wait out a blocking `accept()`.
     let _ = listener.set_nonblocking(true);
     loop {
-        // Stop on the plugin's own flag or on the runtime's unload signal
-        // (`ServiceThreads::join_all`); either way the thread must be gone
-        // before `qq.so` is unmapped.
-        if SERVER_SHUTDOWN.load(Ordering::SeqCst) || ServiceThreads::shutdown_requested() {
+        // Stop on the plugin's own flag, on the runtime's unload signal
+        // (`ServiceThreads::join_all`), or when a replacement generation was
+        // spawned because this loop's socket disappeared. Either way the
+        // thread must be gone before `qq.so` is unmapped.
+        if SERVER_SHUTDOWN.load(Ordering::SeqCst)
+            || ServiceThreads::shutdown_requested()
+            || generation != SERVER_GENERATION.load(Ordering::SeqCst)
+        {
             break;
         }
         match listener.accept() {
@@ -1148,13 +1180,16 @@ fn run_event_loop(listener: std::net::TcpListener) {
 /// Non-blocking accept + WS_SERVER_SHUTDOWN check so a stop request can break
 /// the loop and let the thread exit (required before the .so is dlclose'd on
 /// reload — a thread still executing unloaded code causes SIGILL).
-fn start_ws_server(listener: std::net::TcpListener, port: u16) -> Result<(), String> {
+fn start_ws_server(listener: std::net::TcpListener, port: u16, generation: u64) -> Result<(), String> {
     listener
         .set_nonblocking(true)
         .map_err(|e| format!("ws: set_nonblocking: {e}"))?;
     eprintln!("[qq] WebSocket server listening on port {port}");
     loop {
-        if WS_SERVER_SHUTDOWN.load(Ordering::SeqCst) || ServiceThreads::shutdown_requested() {
+        if WS_SERVER_SHUTDOWN.load(Ordering::SeqCst)
+            || ServiceThreads::shutdown_requested()
+            || generation != WS_SERVER_GENERATION.load(Ordering::SeqCst)
+        {
             eprintln!("[qq] WebSocket server shutting down");
             break;
         }
@@ -1244,6 +1279,18 @@ fn stop_qq_ws_serve() {
     if let Ok(mut running) = WS_SERVER_RUNNING.lock() {
         *running = false;
     }
+}
+
+/// Whether the WebSocket accept thread is still running (poison = dead).
+fn ws_thread_alive() -> bool {
+    WS_SERVER_TICKET
+        .lock()
+        .map(|guard| {
+            guard
+                .as_ref()
+                .is_some_and(|ticket| !ticket.is_finished())
+        })
+        .unwrap_or(false)
 }
 
 fn handle_onebot_event(event: &OneBotEvent) {
@@ -1617,10 +1664,10 @@ fn should_trigger(msg: &IncomingMessage) -> bool {
 // 于是"调整它在该群的行为"不需要重编、更不需要重启。
 
 /// `enabled = false` 时的文案（模型逐字读）。
-const POLICY_TEXT_DISABLED: &str = "本群不允许你发言。保持沉默，不要调用 qq_send。";
+const POLICY_TEXT_DISABLED: &str = "本群不允许你发言。保持沉默，直接 suspend 收尾（不要写一句\"我不说话\"），不要调用 qq_send。";
 
 /// `enabled = true` 时的文案：允许发言，但**不要求**回应。
-const POLICY_TEXT_ENABLED: &str = "本群允许你发言，但不要求你回应。被 @ 或被点名不是发言理由：只有当你确实能补充别人不知道的信息、纠正一个错误、或这句话正是在问你时才说；没有正面价值就保持沉默。";
+const POLICY_TEXT_ENABLED: &str = "本群允许你发言，但不要求你回应。被 @ 或被点名不是发言理由：只有当你确实能补充别人不知道的信息、纠正一个错误、或这句话正是在问你时才说；没有正面价值就保持沉默。（沉默就是直接 suspend 收尾，不是回一句\"我不说了\"。）";
 
 /// 没有任何配置时的开关：默认关闭（本群永久沉默）。
 const DEFAULT_ENABLED: bool = false;
@@ -2402,6 +2449,14 @@ fn build_envelope(msg: &IncomingMessage) -> String {
         notes.push(' ');
         notes.push_str(&mute_note(until, now_ms()));
     }
+    // 消息头里的时间是**那条消息**的发送时间，从来没有"现在几点"：回答
+    // "这条几点发的 / 现在几点"只能靠猜，猜完不调工具、只写一句正文，整轮就被
+    // runtime 判 no_tool_call 丢掉（线上第 68 轮）。所以每轮把本地墙钟时间也带上，
+    // 并且放在契约**之前** —— 契约必须永远是 notes 的最后一段。
+    notes.push_str(&format!(
+        " [now: {}]",
+        format_sent_at(now_ms() as i64)
+    ));
     // 工具契约每轮重申一次：卡片只在会话开头注入，几百轮后离生成点太远，
     // 模型会写一行正文就停（runtime 判 no_tool_call，整轮丢弃）。
     // `notes` 随每条消息下发、且不写进 history，是唯一每轮都在场的槽位。
@@ -2409,9 +2464,15 @@ fn build_envelope(msg: &IncomingMessage) -> String {
     // 只说"必须以工具调用收尾"不够：第 338 轮那个失败样例里，模型记不住
     // `qq_send` 的参数名，就把想说的话写成正文交上去了。契约自己必须带一个
     // **可照抄**的调用形状，并且说清正文不会被转发/补发。
-    notes.push_str(
-        " [turn contract: 这一轮必须以工具调用收尾。要说话就把想说的字全部放进 message，照抄这个形状：{\"node_id\":\"qq_send\",\"target\":\"<上面的 reply target>\",\"message\":\"<你要说的那句话>\"}；不说话、本群不允许发言或被禁言，就用 {\"node_id\":\"suspend\"} 收尾。只写正文、不带任何工具调用，运行时不会转发也不会替你补发：整轮按 no_tool_call 丢弃，群里一个字也看不到。]",
-    );
+    //
+    // 形状里的 `target` 必须是**字面量**（就是上面的 `reply_target`：
+    // `group:<gid>` / `private:<uid>`），不能是 `<上面的 reply target>` 这类
+    // 占位符。占位符的代价是模型照着抄去调 `qq_send`，换回
+    // `expected 'group:<id>' or 'private:<id>'`，一次失败的发送白烧一轮；而发
+    // 不出去正是把它推回裸正文、整轮被判 `no_tool_call` 的那条路。
+    notes.push_str(&format!(
+        " [turn contract: 这一轮必须以工具调用收尾。要说话就把想说的字全部放进 message，照抄这个形状：{{\"node_id\":\"qq_send\",\"target\":\"{reply_target}\",\"message\":\"<你要说的那句话>\"}}；不说话、本群不允许发言或被禁言，就用 {{\"node_id\":\"suspend\"}} 收尾。决定不说话时就直接用 suspend 收尾，不要写旁白交代自己为什么没出声（\"我在\"、\"我插不上嘴\"、\"你们聊你们的\"、\"我只是在旁听\"这类自我状态说明）：旁白同样是正文，运行时一样不会转发，整轮一样按 no_tool_call 丢弃。只接一句、只吐一个槽、只回一个\"嗯\"或一个表情，也一样算发言，必须走 qq_send 的 message。收尾只有两种：qq_send 或 suspend，没有第三种——把问题推回给对方、顺口评一句、声明自己不掺和也一样算发言（“我又不在学校，问他们呗”、“这得问他”、“我不清楚”），照样要放进 qq_send 的 message；不想出声就直接 suspend。还有一类：对别人那条消息本身的反应——附和、共鸣、评价它说得太少（“我也想知道”、“扔俩字就没下文了”、“同问”、“是啊”），看着像“我没在跟谁说话”，其实这句话就是对群里说的，一样算发言，照样要放进 qq_send 的 message；不想出声就直接 suspend。回答一个事实（这条几点发的、现在几点（看 notes 里的 now）、是谁说的、消息 id 是多少），同样是发言，也照样要放进 qq_send 的 message：正文永远不会被转发或补发。只写正文、不带任何工具调用，运行时不会转发也不会替你补发：整轮按 no_tool_call 丢弃，群里一个字也看不到。]"
+    ));
     let session_key = format!("qq:{reply_target}");
     // 有展示名就带上（群名片/昵称，已清洗）；没有则保持旧格式。名字插在
     // `(user <uid>` 之后、`)` 之前，所以 runtime 按 "(user " 切分还原 gid 的
@@ -2663,15 +2724,31 @@ fn handle_qq_serve(req: &NodeRequest) -> Result<NodeResponse, String> {
     // Start HTTP server in background thread. Bind synchronously (before
     // flipping `running`) so a port conflict is reported to the caller and the
     // next start can retry instead of believing a dead server is running.
+    //
+    // Idempotence is keyed on the *thread* and the *socket*, never on the
+    // SERVER_RUNNING flag alone. The 2026-11 outage was exactly that flag
+    // staying true after the accept thread died: every supervisor restart
+    // invocation answered "listening" while port 8099 had no socket. If the
+    // thread is gone, or the port can be bound again, fall through and start a
+    // fresh accept loop.
     {
         let mut running = SERVER_RUNNING.lock().map_err(|e| format!("lock: {e}"))?;
-        if !*running {
-            let addr = format!("0.0.0.0:{port}");
+        let addr = format!("0.0.0.0:{port}");
+        let alive = http_thread_alive();
+        let port_free = std::net::TcpListener::bind(&addr).is_ok();
+        if !*running || !alive || port_free {
             let listener = std::net::TcpListener::bind(&addr)
                 .map_err(|e| format!("qq_serve: cannot bind {addr}: {e}"))?;
+            // Retire a still-alive accept loop whose socket is gone; the
+            // replacement clears SERVER_SHUTDOWN, so the generation is the
+            // only signal that reliably tells the old loop to exit.
+            SERVER_GENERATION.fetch_add(1, Ordering::SeqCst);
+            SERVER_SHUTDOWN.store(false, Ordering::SeqCst);
             *running = true;
             drop(running);
-            let ticket = ServiceThreads::spawn("qq.http", move || run_event_loop(listener));
+            let generation = SERVER_GENERATION.load(Ordering::SeqCst);
+            let ticket =
+                ServiceThreads::spawn("qq.http", move || run_event_loop(listener, generation));
             if let Ok(mut guard) = EVENT_LOOP_TICKET.lock() {
                 *guard = Some(ticket);
             }
@@ -2716,12 +2793,34 @@ fn handle_qq_fetch_messages() -> Result<NodeResponse, String> {
         messages.push(msg);
     }
 
+    // Per-message turn context. This node used to hand back bare
+    // `IncomingMessage` stubs, so a turn driven by the documented poll path had
+    // neither a literal send target nor the "end with a tool call" contract —
+    // exactly the shape that gets answered in prose and dropped as
+    // `no_tool_call`. `build_envelope` is the live poller's own function, so the
+    // two paths cannot drift.
+    let items: Vec<Value> = messages
+        .iter()
+        .enumerate()
+        .map(|(index, msg)| {
+            let env: Value = serde_json::from_str(&build_envelope(msg)).unwrap_or(Value::Null);
+            json!({
+                "index": index,
+                "display": env.get("display").cloned().unwrap_or(Value::Null),
+                "reply_target": env.get("reply_target").cloned().unwrap_or(Value::Null),
+                "notes": env.get("notes").cloned().unwrap_or(Value::Null),
+                "policy_enabled": env.get("policy_enabled").cloned().unwrap_or(Value::Null),
+            })
+        })
+        .collect();
+
     Ok(NodeResponse {
         ok: true,
         node_id: "qq_fetch_messages".to_string(),
+        // Legacy shape, unchanged for existing callers: the bare messages.
         messages: Some(messages),
         message: None,
-        data: None,
+        data: Some(json!({ "items": items })),
         error: None,
     })
 }
@@ -3934,26 +4033,31 @@ fn handle_qq_ws_serve(req: &NodeRequest) -> Result<NodeResponse, String> {
         *AGENT_SESSION_ID.lock().map_err(|e| format!("lock: {e}"))? = Some(sid.clone());
     }
 
-    // Repeated start is idempotent: if the server is already running, report
-    // success without rebinding (which would fail with address-in-use).
+    // Repeated start is idempotent only while the accept thread is alive and
+    // still owns the port. A dead thread with WS_SERVER_RUNNING left true must
+    // fall through and rebind (the same stale-flag failure as qq_serve).
     {
         let mut running = WS_SERVER_RUNNING.lock().map_err(|e| format!("lock: {e}"))?;
-        if !*running {
+        let addr = format!("0.0.0.0:{port}");
+        let alive = ws_thread_alive();
+        let port_free = std::net::TcpListener::bind(&addr).is_ok();
+        if !*running || !alive || port_free {
             // ead1241 ordering: bind synchronously first so a port conflict
             // surfaces as an Err to the caller. Only after a successful bind
             // do we flip the running flag and spawn the accept thread. Hand
             // the bound listener to the thread (rather than dropping and
             // rebinding) so there is no bind race between check and serve.
-            let addr = format!("0.0.0.0:{port}");
             let listener = std::net::TcpListener::bind(&addr)
                 .map_err(|e| format!("qq_ws_serve: cannot bind {addr}: {e}"))?;
-            // Reset shutdown flag now that we hold the socket (in case of a
-            // restart after a previous stop).
+            // Bump the generation so a surviving loop with a dead socket exits
+            // even though the replacement clears the shutdown flag.
+            WS_SERVER_GENERATION.fetch_add(1, Ordering::SeqCst);
             WS_SERVER_SHUTDOWN.store(false, Ordering::SeqCst);
             *running = true;
             drop(running);
+            let generation = WS_SERVER_GENERATION.load(Ordering::SeqCst);
             let ticket = ServiceThreads::spawn("qq.ws", move || {
-                if let Err(e) = start_ws_server(listener, port) {
+                if let Err(e) = start_ws_server(listener, port, generation) {
                     eprintln!("[qq] ws server error: {e}");
                 }
             });
@@ -4350,7 +4454,7 @@ fn docs_value() -> cordis_plugin_sdk::PluginDocs {
             ).with_agent_accessible(),
             node_doc(
                 "qq_fetch_messages",
-                "Fetch queued incoming QQ messages received by qq_serve. Returns all messages and drains the queue. Agent should poll this periodically.",
+                "Fetch queued incoming QQ messages received by qq_serve and drains the queue. Each message also comes back in `data.items` with the live poller's per-turn context (display, reply_target, notes carrying the turn contract, policy_enabled) so a polled turn knows where to send and must end with a tool call; `messages` keeps the old shape.",
                 json!({
                     "type": "object", "required": ["node_id"],
                     "properties": {
@@ -4361,11 +4465,30 @@ fn docs_value() -> cordis_plugin_sdk::PluginDocs {
                     "type": "object",
                     "properties": {
                         "ok": { "type": "boolean" },
-                        "messages": { "type": "array", "items": { "type": "object" } },
+                        "messages": { "type": "array", "items": { "type": "object" }, "description": "Legacy shape: the bare queued messages" },
+                        "data": {
+                            "type": "object",
+                            "properties": {
+                                "items": {
+                                    "type": "array",
+                                    "description": "Same per-message context the live poller sends (built by build_envelope)",
+                                    "items": {
+                                        "type": "object",
+                                        "properties": {
+                                            "index": { "type": "integer", "description": "Position in this batch" },
+                                            "display": { "type": "string", "description": "Rendered message, ready to use as the user turn" },
+                                            "reply_target": { "type": "string", "description": "Literal target for qq_send, e.g. group:123456" },
+                                            "notes": { "type": "string", "description": "Per-turn context: [reply policy: …] [reply target: …] [turn contract: …]" },
+                                            "policy_enabled": { "type": "boolean", "description": "Whether this group/channel may be spoken in" }
+                                        }
+                                    }
+                                }
+                            }
+                        },
                         "error": { "type": ["string", "null"] }
                     }
                 }),
-                &["drains the message queue"],
+                &["drains the message queue", "data.items reuses build_envelope so polled turns carry the same context as the live poller"],
                 &[],
             ),
             node_doc(
@@ -5618,6 +5741,11 @@ mod ws_tests {
 
     #[test]
     fn ws_serve_bind_stop_idempotent_lifecycle() {
+        // The HTTP lifecycle test shares the poller + ServiceThreads registry
+        // with this one; serialise them instead of racing global statics.
+        let _guard = LIFECYCLE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
         // Ensure a clean starting state regardless of test ordering.
         stop_qq_ws_serve();
 
@@ -5672,6 +5800,100 @@ mod ws_tests {
 
         // 清理，避免影响其它 test / 泄漏线程占用端口。
         let _ = handle_qq_ws_serve(&stop_req());
+    }
+}
+
+// ═══════════════════════════════════════════════════════════════════════
+// qq_serve 生命周期单测：accept 线程死掉但 SERVER_RUNNING 仍为 true 时，
+// 重新 invoke 必须真的重新 bind 端口（2026-11 静默失联的根因），而不是
+// 因为旧 flag 就回答 "listening"。
+// ═══════════════════════════════════════════════════════════════════════
+#[cfg(test)]
+mod serve_tests {
+    use super::*;
+    use std::net::TcpListener;
+
+    fn free_port() -> u16 {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        port
+    }
+
+    fn start_req(port: u16) -> NodeRequest {
+        serde_json::from_value(json!({
+            "node_id": "qq_serve",
+            "payload": { "port": port, "onebot_url": "http://127.0.0.1:1" }
+        }))
+        .unwrap()
+    }
+
+    fn stop_req() -> NodeRequest {
+        serde_json::from_value(json!({
+            "node_id": "qq_serve",
+            "action": "stop"
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn qq_serve_restarts_after_thread_dies_and_stays_idempotent() {
+        let _guard = LIFECYCLE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        stop_qq_serve();
+        stop_agent_poller();
+        *SERVER_RUNNING.lock().unwrap() = false;
+
+        let port = free_port();
+        let response = handle_qq_serve(&start_req(port)).expect("first start");
+        assert!(response.ok);
+        assert!(http_thread_alive());
+        assert!(
+            TcpListener::bind(("0.0.0.0", port)).is_err(),
+            "the service must own the port"
+        );
+
+        // Healthy repeated start is idempotent: same accept thread, no rebind.
+        let before = EVENT_LOOP_TICKET
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|ticket| ticket.id());
+        let repeated = handle_qq_serve(&start_req(port)).expect("idempotent start");
+        assert!(repeated.ok);
+        let after = EVENT_LOOP_TICKET
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|ticket| ticket.id());
+        assert_eq!(before, after, "a healthy start must not spawn a new loop");
+
+        // The incident: accept thread is gone, SERVER_RUNNING is still true.
+        stop_qq_serve();
+        assert!(*SERVER_RUNNING.lock().unwrap(), "flag left stale");
+        assert!(!http_thread_alive());
+        assert!(
+            TcpListener::bind(("0.0.0.0", port)).is_ok(),
+            "dead thread released the port"
+        );
+
+        // A re-invocation must rebind instead of trusting the stale flag.
+        let restarted = handle_qq_serve(&start_req(port)).expect("restart");
+        assert!(restarted.ok);
+        assert!(http_thread_alive(), "a fresh accept thread must be running");
+        assert!(
+            TcpListener::bind(("0.0.0.0", port)).is_err(),
+            "the port must be listening again"
+        );
+
+        let _ = handle_qq_serve(&stop_req());
+        assert!(!*SERVER_RUNNING.lock().unwrap());
+        assert!(!http_thread_alive());
+        assert!(
+            TcpListener::bind(("0.0.0.0", port)).is_ok(),
+            "stop must release the port"
+        );
     }
 }
 
@@ -6136,6 +6358,12 @@ mod reply_policy_tests {
                     notes.contains("suspend"),
                     "{case} must name the end tool: {notes}"
                 );
+                // 低信息量回合（只接一句 / 只吐一个槽 / 一个表情）也是发言：
+                // 不点名这种短回复，模型就会判断"这只是闲聊"，写一行正文收尾。
+                assert!(
+                    notes.contains("只接一句"),
+                    "{case} must say a one-line reply is still a message: {notes}"
+                );
             };
 
             // ① 群默认（关闭）：不许发言，但仍必须以工具调用收尾。
@@ -6168,6 +6396,389 @@ mod reply_policy_tests {
             assert!(muted.contains("[muted:"), "{muted}");
             assert_contract(&muted, "muted group");
             clear_mute(123456);
+        });
+    }
+
+    // 只接一句 / 只吐一个槽 / 只回一个"嗯"或一个表情，同样是发言。模型最容易在
+    // 这种低信息量回合判断"这只是闲聊，不用调工具"，然后写一行正文收尾 ——
+    // runtime 判 no_tool_call，整轮丢弃，群里一个字也看不到。契约必须点名这种
+    // 短回复，否则它只约束"想说话"的长回复。
+    #[test]
+    fn envelope_notes_cover_one_line_banter_replies() {
+        with_isolated_fixtures(|root| {
+            let data_dir = root.join("data");
+            let notes_of = |msg: &IncomingMessage| {
+                let env: Value = serde_json::from_str(&build_envelope(msg)).expect("env");
+                env["notes"].as_str().unwrap_or_default().to_string()
+            };
+
+            // ① 群允许发言：一行吐槽也必须走 qq_send 的 message。
+            handle_qq_set_reply_policy(&set_enabled(
+                "qq_set_reply_policy",
+                &data_dir,
+                Some("123456"),
+                true,
+            ))
+            .expect("enable the group");
+            let enabled = notes_of(&sample_msg());
+            assert!(enabled.contains("只接一句"), "enabled group: {enabled}");
+            assert!(
+                enabled.contains("qq_send"),
+                "the short-reply clause must name the send node: {enabled}"
+            );
+            assert!(
+                enabled.contains("永远不会被转发"),
+                "the note must say a bare body is never forwarded: {enabled}"
+            );
+
+            // ② 私聊：同样的短回复一样要进 message。
+            let mut private = sample_msg();
+            private.message_type = "private".to_string();
+            private.sender_id = "789".to_string();
+            let private_notes = notes_of(&private);
+            assert!(private_notes.contains("只接一句"), "private: {private_notes}");
+            assert!(
+                private_notes.contains("qq_send"),
+                "private must name the send node too: {private_notes}"
+            );
+
+            // ③ 这一句仍然只进 notes：history 里的 display 不许带上契约。
+            let env: Value = serde_json::from_str(&build_envelope(&sample_msg())).expect("env");
+            let display = env["display"].as_str().unwrap_or_default().to_string();
+            assert!(
+                !display.contains("只接一句") && !display.contains("turn contract"),
+                "the short-reply clause must stay out of history: {display}"
+            );
+        });
+    }
+
+    // 另一类 no_tool_call：模型判断"这条不该我答"时，把这个判断本身写成了旁白
+    // （"我在""我插不上嘴""你们聊你们的"）。旁白也是正文，运行时一样不转发，
+    // 整轮一样按 no_tool_call 丢弃。所以契约必须点名"沉默就直接 suspend，不要写
+    // 旁白"，否则"保持沉默"看起来就像"回一句说明我不说话"。
+    #[test]
+    fn turn_contract_note_covers_silence_narration() {
+        with_isolated_fixtures(|root| {
+            let data_dir = root.join("data");
+            let contract_of = |msg: &IncomingMessage| -> String {
+                let env: Value = serde_json::from_str(&build_envelope(msg)).expect("env");
+                let notes = env["notes"].as_str().unwrap_or_default();
+                let contract = notes
+                    .rsplit_once("[turn contract: ")
+                    .map(|(_, tail)| tail)
+                    .unwrap_or_default();
+                assert!(
+                    !contract.is_empty(),
+                    "the turn contract must be the last note: {notes}"
+                );
+                contract.to_string()
+            };
+            let display_of = |msg: &IncomingMessage| -> String {
+                let env: Value = serde_json::from_str(&build_envelope(msg)).expect("env");
+                env["display"].as_str().unwrap_or_default().to_string()
+            };
+            let assert_narration_clause = |contract: &str, case: &str| {
+                for required in [
+                    "旁白",
+                    "suspend",
+                    "我在",
+                    "我插不上嘴",
+                    "no_tool_call",
+                    "只写正文",
+                ] {
+                    assert!(
+                        contract.contains(required),
+                        "{case}: the contract must name the silence-narration class ({required}): {contract}"
+                    );
+                }
+            };
+
+            // ① 群默认（关闭）：不许发言，沉默就是 suspend，不是一句旁白。
+            let disabled = contract_of(&sample_msg());
+            assert_narration_clause(&disabled, "disabled group");
+
+            // ② 群允许发言：沉默是这一轮主动选的，同样不许写旁白交代。
+            handle_qq_set_reply_policy(&set_enabled(
+                "qq_set_reply_policy",
+                &data_dir,
+                Some("123456"),
+                true,
+            ))
+            .expect("enable the group");
+            let enabled = contract_of(&sample_msg());
+            assert_narration_clause(&enabled, "enabled group");
+
+            // ③ 私聊：没有群开关，旁白一样会被丢掉。
+            let mut private = sample_msg();
+            private.message_type = "private".to_string();
+            private.sender_id = "789".to_string();
+            assert_narration_clause(&contract_of(&private), "private");
+
+            // ④ 群被禁言：这一轮更想说"我插不上嘴"，契约同样点名。
+            record_mute(123456, now_ms() as i64 + 600_000);
+            let muted = contract_of(&sample_msg());
+            assert_narration_clause(&muted, "muted group");
+            clear_mute(123456);
+
+            // 旁白那一类只进 notes：history 里的 display 不许带上契约。
+            let display = display_of(&sample_msg());
+            assert!(
+                !display.contains("旁白") && !display.contains("我插不上嘴"),
+                "the contract must stay out of history: {display}"
+            );
+        });
+    }
+
+    // 第三类 no_tool_call：模型判断"这条不该我答"，于是把推脱 / 交还问题写成
+    // 正文交上去（"我又不在学校，问他们呗""这得问他""我不清楚"）。推脱也是
+    // 发言，运行时一样不转发，整轮一样按 no_tool_call 丢弃。所以契约必须说清
+    // 收尾**只有两种**：qq_send 或 suspend，没有第三种；不想出声就直接 suspend。
+    #[test]
+    fn turn_contract_note_covers_handoff_replies() {
+        with_isolated_fixtures(|root| {
+            let data_dir = root.join("data");
+            let contract_of = |msg: &IncomingMessage| -> String {
+                let env: Value = serde_json::from_str(&build_envelope(msg)).expect("env");
+                let notes = env["notes"].as_str().unwrap_or_default();
+                let contract = notes
+                    .rsplit_once("[turn contract: ")
+                    .map(|(_, tail)| tail)
+                    .unwrap_or_default();
+                assert!(
+                    !contract.is_empty(),
+                    "the turn contract must be the last note: {notes}"
+                );
+                contract.to_string()
+            };
+            let display_of = |msg: &IncomingMessage| -> String {
+                let env: Value = serde_json::from_str(&build_envelope(msg)).expect("env");
+                env["display"].as_str().unwrap_or_default().to_string()
+            };
+            let assert_handoff_clause = |contract: &str, case: &str| {
+                for required in [
+                    "收尾只有两种",
+                    "问他们",
+                    "qq_send",
+                    "suspend",
+                    "no_tool_call",
+                ] {
+                    assert!(
+                        contract.contains(required),
+                        "{case}: the contract must name the hand-off class ({required}): {contract}"
+                    );
+                }
+                // 契约仍是 notes 的最后一段：尾巴里不能再出现别的 note 标记。
+                assert!(
+                    !contract.contains('['),
+                    "{case}: nothing may follow the contract: {contract}"
+                );
+            };
+
+            // ① 群默认（关闭）：把问题推回别人也仍然是发言，只是不许发。
+            let disabled = contract_of(&sample_msg());
+            assert_handoff_clause(&disabled, "disabled group");
+
+            // ② 群允许发言：顺口把问题交还出去，同样要走 qq_send 的 message。
+            handle_qq_set_reply_policy(&set_enabled(
+                "qq_set_reply_policy",
+                &data_dir,
+                Some("123456"),
+                true,
+            ))
+            .expect("enable the group");
+            let enabled = contract_of(&sample_msg());
+            assert_handoff_clause(&enabled, "enabled group");
+
+            // ③ 私聊：没有群开关，推脱一样会被 runtime 丢掉。
+            let mut private = sample_msg();
+            private.message_type = "private".to_string();
+            private.sender_id = "789".to_string();
+            assert_handoff_clause(&contract_of(&private), "private");
+
+            // ④ 群被禁言：这一轮更容易想"我又不在学校，问他们呗"收尾，契约同样点名。
+            record_mute(123456, now_ms() as i64 + 600_000);
+            assert_handoff_clause(&contract_of(&sample_msg()), "muted group");
+            clear_mute(123456);
+
+            // 这一类只进 notes：history 里的 display 不许带上契约或原句。
+            for msg in [&sample_msg(), &private] {
+                let display = display_of(msg);
+                assert!(
+                    !display.contains("问他们") && !display.contains("turn contract"),
+                    "the contract must stay out of history: {display}"
+                );
+            }
+        });
+    }
+
+    // 第四类 no_tool_call：模型读到的不是"对自己说的话"，而是对别人那条消息
+    // 本身的反应——附和、共鸣、评价它说得太少（"我也想知道，扔俩字就没下文了"）。
+    // 它看着像"我没在跟谁说话"，其实这句话就是对群里说的；运行时一样不转发、
+    // 不补发，整轮按 no_tool_call 丢弃。契约必须点名这一类，否则"没被点名"就
+    // 等于"不用放进 message"。
+    #[test]
+    fn turn_contract_note_covers_reaction_replies() {
+        with_isolated_fixtures(|root| {
+            let data_dir = root.join("data");
+            let contract_of = |msg: &IncomingMessage| -> String {
+                let env: Value = serde_json::from_str(&build_envelope(msg)).expect("env");
+                let notes = env["notes"].as_str().unwrap_or_default();
+                let contract = notes
+                    .rsplit_once("[turn contract: ")
+                    .map(|(_, tail)| tail)
+                    .unwrap_or_default();
+                assert!(
+                    !contract.is_empty(),
+                    "the turn contract must be the last note: {notes}"
+                );
+                contract.to_string()
+            };
+            let display_of = |msg: &IncomingMessage| -> String {
+                let env: Value = serde_json::from_str(&build_envelope(msg)).expect("env");
+                env["display"].as_str().unwrap_or_default().to_string()
+            };
+            let assert_reaction_clause = |contract: &str, case: &str| {
+                for required in [
+                    "我也想知道",
+                    "扔俩字就没下文了",
+                    "qq_send",
+                    "suspend",
+                    "no_tool_call",
+                ] {
+                    assert!(
+                        contract.contains(required),
+                        "{case}: the contract must name the reaction class ({required}): {contract}"
+                    );
+                }
+                // 这一类是**一段**说明，不是反复堆叠的句子：重复插入读起来像卡带。
+                assert_eq!(
+                    contract.matches("我也想知道").count(),
+                    1,
+                    "{case}: the reaction clause must appear once: {contract}"
+                );
+            };
+
+            // ① 群默认（关闭）：附和别人的话也是发言，只是不许发。
+            let disabled = contract_of(&sample_msg());
+            assert_reaction_clause(&disabled, "disabled group");
+
+            // ② 群允许发言：对别人那条消息的反应照样要放进 qq_send 的 message。
+            handle_qq_set_reply_policy(&set_enabled(
+                "qq_set_reply_policy",
+                &data_dir,
+                Some("123456"),
+                true,
+            ))
+            .expect("enable the group");
+            let enabled = contract_of(&sample_msg());
+            assert_reaction_clause(&enabled, "enabled group");
+
+            // ③ 私聊：没有群开关，"同问""是啊"一样会被 runtime 丢掉。
+            let mut private = sample_msg();
+            private.message_type = "private".to_string();
+            private.sender_id = "789".to_string();
+            assert_reaction_clause(&contract_of(&private), "private");
+
+            // ④ 群被禁言：这一轮最容易只想"共鸣一下"，契约同样点名。
+            record_mute(123456, now_ms() as i64 + 600_000);
+            assert_reaction_clause(&contract_of(&sample_msg()), "muted group");
+            clear_mute(123456);
+
+            // 这一类只进 notes：history 里的 display 不许带上契约或原句。
+            for msg in [&sample_msg(), &private] {
+                let display = display_of(msg);
+                assert!(
+                    !display.contains("我也想知道") && !display.contains("turn contract"),
+                    "the contract must stay out of history: {display}"
+                );
+            }
+        });
+    }
+
+    // "这条几点发的 / 现在几点" 是事实题：消息头里的时间只说**那条消息**何时发出，
+    // 从来没有"现在几点"。线上第 68 轮模型只能猜（"现在系统时间差不多北京时间11点"），
+    // 猜完不调工具、只写一句正文，整轮被判 no_tool_call 丢掉。所以 notes 里带
+    // `[now: …]`（本地时间），并且契约点名这一类事实回答也必须走 qq_send 的 message。
+    #[test]
+    fn envelope_notes_carry_the_current_time_for_factual_answers() {
+        with_isolated_fixtures(|_root| {
+            let notes_of = |msg: &IncomingMessage| {
+                let env: Value = serde_json::from_str(&build_envelope(msg)).unwrap_or(Value::Null);
+                env.get("notes")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string()
+            };
+            let display_of = |msg: &IncomingMessage| {
+                let env: Value = serde_json::from_str(&build_envelope(msg)).unwrap_or(Value::Null);
+                env.get("display")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string()
+            };
+            // `now` 是**调用那一刻**的本地墙钟时间，只精确到分钟：前后各取一次就够。
+            let carries_now = |notes: &str| {
+                let before = format!("[now: {}]", format_sent_at(now_ms() as i64));
+                let after = format!("[now: {}]", format_sent_at(now_ms() as i64));
+                notes.contains(&before) || notes.contains(&after)
+            };
+            let contract_of = |notes: &str| {
+                notes
+                    .rsplit_once("[turn contract: ")
+                    .map(|(_, tail)| tail.to_string())
+                    .unwrap_or_default()
+            };
+
+            // ① 群消息：notes 里的 now 就是这一轮的时间。
+            let notes = notes_of(&sample_msg());
+            assert!(
+                carries_now(&notes),
+                "notes must carry the current local time: {notes}"
+            );
+
+            // ② 渠道报了发送时间：header 说"那条消息"何时发的，now 说"现在几点"，
+            //    两个都在，互不顶替。
+            let mut stamped = sample_msg();
+            stamped.sent_at_ms = Some(1_793_300_000_000);
+            let display = display_of(&stamped);
+            assert!(
+                display.contains(&format_sent_at(1_793_300_000_000)),
+                "the header keeps the message's own send time: {display}"
+            );
+            let stamped_notes = notes_of(&stamped);
+            assert!(carries_now(&stamped_notes), "{stamped_notes}");
+
+            // ③ 契约点名这一类事实回答（几点发的 / 现在几点 / 谁说的 / 消息 id）。
+            let contract = contract_of(&stamped_notes);
+            assert!(
+                !contract.is_empty(),
+                "the turn contract is still the last note: {stamped_notes}"
+            );
+            for phrase in ["这条几点发的", "现在几点", "是谁说的", "消息 id 是多少"] {
+                assert!(
+                    contract.contains(phrase),
+                    "the contract must name the factual-answer class ({phrase}): {contract}"
+                );
+            }
+
+            // ④ 私聊同样处理：没有群开关，但事实题不会因此消失。
+            let mut private = sample_msg();
+            private.message_type = "private".to_string();
+            private.sender_id = "789".to_string();
+            let private_notes = notes_of(&private);
+            assert!(carries_now(&private_notes), "private: {private_notes}");
+            assert!(
+                contract_of(&private_notes).contains("这条几点发的"),
+                "private must get the same contract: {private_notes}"
+            );
+
+            // ⑤ now 与契约都只进 notes：history 里的 display 一个字都不许多。
+            for msg in [&sample_msg(), &private, &stamped] {
+                let display = display_of(msg);
+                assert!(!display.contains("[now:"), "{display}");
+                assert!(!display.contains("turn contract"), "{display}");
+                assert!(!display.contains("这条几点发的"), "{display}");
+            }
         });
     }
 
@@ -6206,6 +6817,79 @@ mod reply_policy_tests {
             assert!(
                 !display.contains("turn contract") && !display.contains("只写正文"),
                 "the contract must stay out of history: {display}"
+            );
+        });
+    }
+
+    // 契约里的 target 必须是**字面量**（`group:<gid>` / `private:<uid>`），
+    // 不能是 `<上面的 reply target>` 这类占位符：模型照抄占位符去调 qq_send，
+    // 只会换回 `expected 'group:<id>' or 'private:<id>'`，白烧一轮；而发送失败
+    // 正是把它推回裸正文、整轮被判 `no_tool_call` 的那条路。
+    #[test]
+    fn turn_contract_note_has_a_literal_reply_target() {
+        with_isolated_fixtures(|_root| {
+            // 直接读 notes 里契约段的 target 值（不硬编码），好和 envelope 的
+            // `reply_target` 逐字对比。
+            let contract_target = |notes: &str| -> String {
+                let contract = notes
+                    .rsplit_once("[turn contract: ")
+                    .map(|(_, tail)| tail)
+                    .unwrap_or_default();
+                let (_, after_key) = contract.split_once("\"target\":\"").unwrap_or_else(|| {
+                    panic!("the turn contract must carry a target field: {contract}")
+                });
+                after_key
+                    .split_once('"')
+                    .map(|(target, _)| target.to_string())
+                    .unwrap_or_else(|| panic!("the target value must be quoted: {contract}"))
+            };
+
+            // ① 群消息：契约里的 target 就是这个群的字面量。
+            let env: Value = serde_json::from_str(&build_envelope(&sample_msg())).expect("env");
+            let notes = env["notes"].as_str().unwrap_or_default().to_string();
+            let reply_target = env["reply_target"]
+                .as_str()
+                .expect("reply_target must be a string")
+                .to_string();
+            assert_eq!(reply_target, "group:123456");
+            assert!(
+                notes.contains("\"target\":\"group:123456\""),
+                "the turn contract must carry the literal target: {notes}"
+            );
+            assert_eq!(
+                contract_target(&notes),
+                reply_target,
+                "the contract target and reply_target must be the same string: {notes}"
+            );
+            assert!(
+                !notes.contains("上面的 reply target"),
+                "a placeholder target costs a failed qq_send round trip: {notes}"
+            );
+
+            // ② 私聊：同一个规律，字面量换成 `private:<uid>`。
+            let mut private = sample_msg();
+            private.message_type = "private".to_string();
+            private.sender_id = "789".to_string();
+            let env: Value =
+                serde_json::from_str(&build_envelope(&private)).expect("private env");
+            let notes = env["notes"].as_str().unwrap_or_default().to_string();
+            let reply_target = env["reply_target"]
+                .as_str()
+                .expect("reply_target must be a string")
+                .to_string();
+            assert_eq!(reply_target, "private:789");
+            assert!(
+                notes.contains("\"target\":\"private:789\""),
+                "the turn contract must carry the literal private target: {notes}"
+            );
+            assert_eq!(
+                contract_target(&notes),
+                reply_target,
+                "the contract target and reply_target must be the same string: {notes}"
+            );
+            assert!(
+                !notes.contains("上面的 reply target"),
+                "a placeholder target costs a failed qq_send round trip: {notes}"
             );
         });
     }
@@ -7497,6 +8181,102 @@ mod group_request_tests {
         }
         assert!(node.input_schema["properties"].get("flag").is_some());
         assert!(node.input_schema["properties"].get("reason").is_some());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::test_support::with_isolated_fixtures;
+    use super::*;
+
+    fn sample_msg() -> IncomingMessage {
+        IncomingMessage {
+            message_type: "group".to_string(),
+            sender_id: "123456".to_string(),
+            user_id: "789".to_string(),
+            message: "hello".to_string(),
+            message_id: Some(1),
+            reply_to_msg_id: None,
+            sender_name: None,
+            sender_role: None,
+            sent_at_ms: None,
+            raw_event: None,
+        }
+    }
+
+    fn clear_queue() {
+        MESSAGE_QUEUE
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .clear();
+        RECENT_MESSAGE_IDS
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .clear();
+    }
+
+    /// The documented poll path (`qq_fetch_messages`) must hand back the same
+    /// per-message context the live poller sends through `build_envelope`.
+    ///
+    /// A bare `IncomingMessage` leaves the model with no literal send target and
+    /// no end-of-turn rule, so it writes a one-line reply as prose and the
+    /// runtime drops the whole turn as `no_tool_call`. Both halves are asserted
+    /// here: the legacy `messages` array keeps the old shape, and `data.items`
+    /// carries `reply_target` plus the turn contract in `notes`.
+    #[test]
+    fn qq_fetch_messages_carries_the_turn_contract() {
+        with_isolated_fixtures(|_root| {
+            clear_queue();
+            MESSAGE_QUEUE
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .push_back(sample_msg());
+
+            let resp = handle_qq_fetch_messages().expect("fetch must succeed");
+            assert!(resp.ok);
+            assert_eq!(resp.node_id, "qq_fetch_messages");
+
+            // The legacy array is unchanged in shape: one entry, same text.
+            let legacy = resp.messages.as_ref().expect("legacy messages array");
+            let bare = legacy
+                .iter()
+                .find(|msg| msg.sender_id == "123456" && msg.message == "hello")
+                .expect("the queued message must still come back in `messages`");
+            assert_eq!(bare.message_type, "group");
+
+            // …and the same message also carries the per-turn context.
+            let data = resp.data.expect("data carries the per-message context");
+            let items = data["items"].as_array().expect("items array");
+            let item = items
+                .iter()
+                .find(|item| item["reply_target"] == "group:123456")
+                .expect("the group message must carry a literal reply target");
+            assert!(item["index"].as_u64().is_some(), "index must be set: {item}");
+            assert_eq!(item["policy_enabled"], false, "{item}");
+
+            let display = item["display"].as_str().expect("display");
+            assert!(display.ends_with("]: hello"), "{display}");
+
+            let notes = item["notes"].as_str().expect("notes");
+            assert!(notes.starts_with("[reply policy: "), "{notes}");
+            for required in [
+                "\"node_id\":\"qq_send\"",
+                "\"node_id\":\"suspend\"",
+                "只写正文",
+            ] {
+                assert!(
+                    notes.contains(required),
+                    "notes must contain {required:?}: {notes}"
+                );
+            }
+            assert_eq!(
+                notes.matches("[turn contract: ").count(),
+                1,
+                "the turn contract is restated exactly once: {notes}"
+            );
+
+            clear_queue();
+        });
     }
 }
 

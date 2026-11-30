@@ -6,6 +6,10 @@ impl RuntimeHost {
             .startup_invocations
             .lock()
             .unwrap_or_else(|poison| poison.into_inner()) = invocations;
+        // Keep the supervisor's records in step with what startup actually
+        // invoked, so `get_kernel_status` can report health even before the
+        // background loop takes its first sample.
+        self.reset_service_records();
     }
 
     pub(crate) fn restart_services_for(&self, plugin_paths: &[String]) {

@@ -36,10 +36,12 @@ use crate::service::doc_registry::DocRegistry;
 use crate::service::graph_registry::{
     GraphRegistry, RegisteredNet, RegisteredNetEdge, RegisteredNetEdgeKind,
 };
+use crate::service::supervisor::{ServiceHealthStatus, ServiceRecord};
 use cordis_plugin_sdk::NodeType;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+use service_guard::ServiceSupervisorHandle;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
@@ -532,6 +534,12 @@ pub struct KernelStatus {
     pub blocked_iteration_count: usize,
     pub plugin_iteration_total: usize,
     pub last_plugin_iteration: Option<PluginIterationStatus>,
+    /// Health of every startup-invoked service node. A service that stopped
+    /// listening is `healthy: false` here even while the process is up; this
+    /// is the field that makes the three-day silent outage impossible to
+    /// mistake for a healthy runtime.
+    #[serde(default)]
+    pub services: Vec<ServiceHealthStatus>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -650,6 +658,10 @@ pub struct RuntimeHost {
     profile_fallback: Mutex<BTreeMap<String, ProfileFallbackEntry>>,
     pub service_registry: Arc<crate::context::ServiceRegistry>,
     startup_invocations: Mutex<Vec<StartupInvocation>>,
+    /// Per-node supervisor bookkeeping (counters, backoff, last error).
+    service_records: Mutex<Vec<ServiceRecord>>,
+    /// The background supervisor thread, when one was started.
+    service_supervisor: Mutex<Option<ServiceSupervisorHandle>>,
     interactive_rollback: Mutex<PluginEditRollback>,
     kernel: RuntimeKernel,
 }
@@ -1460,6 +1472,8 @@ impl RuntimeHost {
             profile_fallback: Mutex::new(BTreeMap::new()),
             service_registry,
             startup_invocations: Mutex::new(Vec::new()),
+            service_records: Mutex::new(Vec::new()),
+            service_supervisor: Mutex::new(None),
             interactive_rollback,
         };
         host.detect_crash_and_recover();
@@ -5735,6 +5749,7 @@ mod agent;
 /// 可信元数据注入：只测注入规则本身（内核侧不需要真插件）。
 mod kernel;
 mod reload;
+mod service_guard;
 
 #[cfg(test)]
 mod turn_meta_tests;

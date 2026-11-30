@@ -2225,7 +2225,7 @@ fn should_process(msg: &IncomingMessage) -> bool {
 /// and nobody sees the reply. So the rule rides along with every envelope in
 /// the one-shot `notes` field (context only: never part of `display`, i.e.
 /// never part of the history text).
-const TURN_CONTRACT_NOTE: &str = r#"[turn contract: 这一轮必须以工具调用收尾——要回话就收尾于 {"action":"respond","message":"<回复正文>"}（也可以自己调 feishu_send 主动发）；不说话就 {"action":"suspend"}。只写正文、一次工具都不调，整轮会被 runtime 判 no_tool_call 丢弃，聊天里一个字也看不到。]"#;
+const TURN_CONTRACT_NOTE: &str = r#"[turn contract: 这一轮必须以工具调用收尾——要回话就收尾于 {"action":"respond","message":"<回复正文>"}（也可以自己调 feishu_send 主动发）；不说话就 {"action":"suspend"}。只接一句、只吐一个槽、只回一个"嗯"或一个表情，也一样算发言，必须收尾于 respond 的 message：正文不会补发。收尾只有两种：respond 或 suspend，没有第三种——把问题推回给对方、顺口评一句、声明自己不掺和也一样算发言（\"我又不在学校，问他们呗\"、\"这得问他\"、\"我不清楚\"），照样要放进 respond 的 message；不想出声就直接 suspend。只写正文、一次工具都不调，整轮会被 runtime 判 no_tool_call 丢弃，聊天里一个字也看不到。]"#;
 
 /// Build the runtime routing envelope for a message.
 fn build_envelope(msg: &IncomingMessage) -> String {
@@ -3742,6 +3742,57 @@ mod tests {
         assert_eq!(group["notes"].as_str().unwrap(), TURN_CONTRACT_NOTE);
         assert_eq!(private["conversation_kind"], "private");
         assert_eq!(group["conversation_kind"], "group");
+    }
+
+    // 只接一句、只吐一个槽、只回一个"嗯"或一个表情，也同样是发言：note 必须
+    // 把这条讲明白，否则模型会以为这么短的话不必调工具，整轮被 runtime 丢弃。
+    #[test]
+    fn envelope_note_covers_one_line_banter() {
+        let env = envelope_of(&display_msg("group", false, None));
+        let notes = env["notes"].as_str().unwrap();
+        assert!(
+            notes.contains("只接一句"),
+            "notes must say a one-line reply still counts as speaking: {notes}"
+        );
+        assert!(notes.contains("respond"), "notes: {notes}");
+        assert!(notes.contains("suspend"), "notes: {notes}");
+    }
+
+    // 推脱/交还问题（"我又不在学校，问他们呗"）也同样是发言：note 必须写明收尾
+    // 只有 respond / suspend 两种，这类句子照样进 respond 的 message，否则整轮
+    // 会被 runtime 判 no_tool_call 丢掉。
+    #[test]
+    fn turn_contract_note_covers_handoff_replies() {
+        let cases = [
+            display_msg("group", false, None),
+            display_msg("p2p", false, None),
+            display_msg("group", true, None),
+            display_msg("p2p", true, Some("小明")),
+        ];
+        for im in cases {
+            let env = envelope_of(&im);
+            let notes = env["notes"]
+                .as_str()
+                .unwrap_or_else(|| panic!("{} envelope must carry notes", im.chat_type));
+            for needle in [
+                "收尾只有两种",
+                "问他们",
+                "respond",
+                "suspend",
+                "no_tool_call",
+            ] {
+                assert!(
+                    notes.contains(needle),
+                    "notes must repeat {needle:?}, got: {notes}"
+                );
+            }
+            // One line only — a per-turn hint must stay short.
+            assert!(!notes.contains('\n'), "notes must stay one line: {notes}");
+            // The note is per-turn context and must never ride in display.
+            let display = env["display"].as_str().unwrap();
+            assert!(!display.contains("问他们"), "display: {display}");
+            assert!(!display.contains("turn contract"), "display: {display}");
+        }
     }
 
     // A resolved name must not disturb the routing/identity fields.
