@@ -1320,6 +1320,28 @@ last_error}]`。`RuntimeHost::service_health()` 在**读取时重新探针**，�
 问状态也不会把死端口报成 healthy。控制 socket 新增只读 `{"action":"get_service_health"}`，
 返回同样的数组。
 
+**健康汇报改造（同日）**：此前每小时发的
+`✅ Self-check | N plugins | M nodes | 0 zombies` 全是虚荣指标——插件数/节点数不会因端口死亡
+而变，zombies 恒为 0，所以 2.5 天断流期间它一直显示 ✅。现在由纯函数
+`kernel::health::format_health_line(HealthSnapshot)` 生成：
+
+- 正常：`✅ 在线 2d4h | 3/3 服务 | 入站 3m 前 | 重启 0 | 失败 0`
+- 异常：`⚠ 6h12m 无入站消息 | qq::qq_serve unhealthy (restarts 2) | 3 服务中 2 正常 | 重启 1 | 失败 1`
+
+判定规则：全部服务 healthy、无僵尸、入站批次在 2 小时内（从未收到则要求启动不足 2 小时）→
+`✅`；否则 `⚠`，并按时效严重度排序（入站静默 → 不健康服务 → 僵尸，后者只在非 0 时出现）。
+入站时刻由 `RuntimeHost.last_inbound_ms`（`AtomicU64`，0 = 从未）承载：inbox 循环每收到一个
+分片批次调用一次 `record_inbound_batch()`，只读房间的 `agent_ingest` 同样调用（它不经过
+`agent_send`）。服务健康直接读 supervisor 的 `service_health()`，`重启 N` 是 `restarts > 0` 的
+服务数，`失败 M` 是当前 unhealthy 的服务数。
+
+**测试**：
+- `kernel::health::tests`：正常（含 `3/3`）、服务 unhealthy（含 fqn + restarts）、6h12m 无入站、
+  从未入站且启动 <2h / >2h、恰好 2h 边界、僵尸有无（0 时不出现在文本里）、时长格式
+  （`0s/45s/1m30s/15m/6h12m/2d4h`）、`run_check` 全链路。
+- `host::tests::agent_ingest_records_inbound_activity`：只读房间的 inbox 入口必须推进
+  `last_inbound_ms`。
+
 **避免误杀**：只监管 startup invoke 过的节点；只在证据成立时判定；重启后有 grace；failing 后
 退避；`None` 契约不当作 0。qq 插件侧同时修了"幂等"的判据——原来只看 `SERVER_RUNNING` 布尔
 （线程死了也还是 true），现在同时看 accept 线程 `is_finished()` 和端口是否还能 bind，并用

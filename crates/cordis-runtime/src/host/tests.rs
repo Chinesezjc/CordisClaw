@@ -947,6 +947,31 @@ fn agent_ingest_writes_history_and_snapshot_without_a_turn() {
     host.drop_session(&session_id);
 }
 
+/// `agent_ingest` is the inbox entry point for a read-only channel, so it must
+/// stamp `last_inbound_ms` even though no turn (and no `agent_send`) runs.
+/// Without this a read-only room would look permanently silent to the health
+/// line.
+#[test]
+#[serial]
+fn agent_ingest_records_inbound_activity() {
+    let host = shared_host();
+    let handle = host
+        .agent_start_with(AgentSessionKind::RuntimeShell, AgentStartOptions::default())
+        .expect("agent should start");
+    let session_id = handle.session_id;
+    let before = host.last_inbound_ms();
+    host.agent_ingest(&session_id, "read-only message")
+        .expect("ingest must succeed");
+    let after = host
+        .last_inbound_ms()
+        .expect("ingest must stamp inbound traffic");
+    assert!(
+        before.is_none_or(|before| after >= before),
+        "inbound stamp went backwards: {before:?} -> {after}"
+    );
+    host.drop_session(&session_id);
+}
+
 #[test]
 #[serial]
 fn drop_session_idempotent_on_missing() {

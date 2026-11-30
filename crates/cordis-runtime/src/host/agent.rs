@@ -906,6 +906,9 @@ impl RuntimeHost {
     /// called and no assistant reply exists. When the policy is turned back on,
     /// the next real turn sees everything that accumulated.
     pub fn agent_ingest(&self, session_id: &str, input: &str) -> Result<(), RuntimeError> {
+        // A read-only channel never reaches `agent_send`, so ingest is its
+        // inbox entry point for the "messages are still arriving" signal.
+        self.record_inbound_batch();
         let mut guard = self
             .agent_sessions
             .lock()

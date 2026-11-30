@@ -1003,6 +1003,11 @@ fn run_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                     if session_key.is_empty() || envs.is_empty() {
                         continue;
                     }
+                    // A delivered batch is the channel's liveness signal. The
+                    // health line goes red once this timestamp stops
+                    // advancing, which is how a dead QQ port becomes visible
+                    // while the process itself still looks alive.
+                    host.record_inbound_batch();
                     let data_dir = host.data_dir();
                     // Fixed-template reply through a GIVEN envelope's route —
                     // the no-LLM send path shared by command replies and

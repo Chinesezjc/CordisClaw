@@ -74,7 +74,7 @@
 | `crates/cordis-runtime/src/kernel/plugin_iteration.rs` | 插件迭代：策略校验、编辑执行器（P0-5 备份先行）、回滚日志（P0-6 tmp+fsync+rename + generation_id）、canary 判定；symlink escape guard（P0-20） | `PluginEditExecutor`、`PluginEditRollback`、`CanaryReport`、`atomic_write` |
 | `crates/cordis-runtime/src/kernel/verifier.rs` | 验证 pipeline：static_check / tests / safety stage；argv-based shell runner（P0-1 命令注入修复）、每命令 wall-clock timeout；`plugin:` 命令走 candidate invoker（P0-4）；tree hash TOCTOU 检查（P0-3） | `CommandVerifier`、`VerificationProfile`、`VerifyOptions`、`hash_source_tree` |
 | `crates/cordis-runtime/src/kernel/notify.rs` | 通知总线：注册去重（P1-10）、发送、`unregister_plugin` | `notify::register`、`notify::send` |
-| `crates/cordis-runtime/src/kernel/health.rs` | 定期健康检查循环 + 可停止 handle（P1-11） | `start_health_loop`、`HealthLoopHandle` |
+| `crates/cordis-runtime/src/kernel/health.rs` | 定期健康检查循环 + 可停止 handle（P1-11）；纯函数 `format_health_line` 汇报入站时效 / 服务健康 / 重启失败计数（虚荣指标已移除） | `start_health_loop`、`HealthLoopHandle`、`format_health_line`、`HealthSnapshot` |
 | `crates/cordis-runtime/src/kernel/mod.rs` | Kernel 模块导出聚合 | `pub mod auto_update/plugin_iteration/verifier/notify/health/...` |
 
 > **已删除**: `kernel/loop.rs`（9 阶段 Petri Net 替换为 agent loop）、`kernel/planner.rs`（独立 LLM 路径合并到 AgentSession）
