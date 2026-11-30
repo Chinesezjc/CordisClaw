@@ -599,6 +599,31 @@ fn update_index_node_summary(root: &Path, plugin_path: &str, node_id: &str, summ
     .expect("write index");
 }
 
+/// Rewrite one node's summary in a plugin's on-disk **manifest** docs
+/// (`plugins/<path>/docs/agent/interfaces.json`), which is what registration
+/// reads for dylib plugins.
+fn update_interfaces_node_summary(root: &Path, plugin_path: &str, node_id: &str, summary: &str) {
+    let docs_path = root
+        .join("plugins")
+        .join(plugin_path)
+        .join("docs/agent/interfaces.json");
+    let mut value: Value =
+        serde_json::from_str(&fs::read_to_string(&docs_path).expect("read interfaces"))
+            .expect("parse interfaces");
+    let node = value["nodes"]
+        .as_array_mut()
+        .expect("docs nodes")
+        .iter_mut()
+        .find(|node| node.get("id").and_then(|v| v.as_str()) == Some(node_id))
+        .expect("node entry");
+    node["summary"] = Value::String(summary.to_string());
+    fs::write(
+        &docs_path,
+        serde_json::to_string_pretty(&value).expect("serialize interfaces"),
+    )
+    .expect("write interfaces");
+}
+
 /// 只含一个 JSON 工件（`process` 执行）插件的 fixtures 树。
 ///
 /// 门禁 / 回滚 / 审批用例测的是内核状态机，不是「cargo 能不能编译一个
@@ -921,37 +946,62 @@ fn runtime_host_reload_failure_keeps_current_snapshot() {
 }
 
 #[test]
-fn runtime_host_reload_observes_docs_drift_issue() {
+fn runtime_host_manifest_docs_win_and_drift_is_refused_at_invoke() {
     if !support::linux_dylib_artifacts_available() {
         eprintln!("[skip] fixture dylibs are x86_64-linux only; skipping on this host");
         return;
     }
-    // 5.2.27: semantics updated for the P0-14/P2-34 docs auto-heal. The
-    // dylib's embedded docs are ground truth; tampering with the cached
-    // copy in index.json no longer propagates a "docs_changed" snapshot
-    // diff — instead the loader detects the drift and heals the cache
-    // BACK from the artifact. Assert the heal, not the old propagation.
+    // Registration is manifest-only: a dylib's node table comes from
+    // `plugins/<path>/docs/agent/interfaces.json`, never from `dlopen`ing the
+    // artifact at boot. So the index cache cannot change what a reload
+    // registers, and a *manifest* that disagrees with the library is refused at
+    // the first invoke instead of being silently healed.
     let temp = setup_fixture_copy();
     let host = RuntimeHost::boot(temp.path()).expect("host should boot");
     let original_summary =
         plugin_node_summary(host.current_snapshot().as_ref(), "shell", "shell_entry");
     let tampered_summary = "Start the CordisClaw terminal with updated docs.";
 
+    // Tampering with the index cache alone changes nothing: interfaces.json is
+    // the manifest the registry is built from.
     update_index_node_summary(temp.path(), "shell", "shell_entry", tampered_summary);
     host.reload("/").expect("reload should succeed");
-
-    // Auto-heal wins: the live snapshot serves the artifact's original
-    // summary, not the tampered cache entry.
     assert_eq!(
         plugin_node_summary(host.current_snapshot().as_ref(), "shell", "shell_entry"),
-        original_summary
+        original_summary,
+        "the index cache must not override the plugin's own manifest docs"
     );
-    // And the on-disk cache is healed back too.
-    let index_text =
-        fs::read_to_string(temp.path().join("artifacts/index.json")).expect("read healed index");
+
+    // Tampering with the manifest itself is registered as-is (no dylib is
+    // opened to compare against, by design).
+    update_interfaces_node_summary(temp.path(), "shell", "shell_entry", tampered_summary);
+    host.reload("/").expect("reload should succeed");
+    assert_eq!(
+        plugin_node_summary(host.current_snapshot().as_ref(), "shell", "shell_entry"),
+        tampered_summary
+    );
+
+    // The first invoke activates the dylib and refuses the call: the library
+    // cannot satisfy the manifest it was registered under.
+    let err = host
+        .invoke(
+            "shell",
+            "shell_entry",
+            json!({ "action": "start_terminal", "command": "echo hi" }).to_string(),
+        )
+        .expect_err("manifest/dylib docs drift must refuse the call");
     assert!(
-        !index_text.contains(tampered_summary),
-        "tampered summary must be healed out of index.json"
+        err.to_string().contains("ContractViolation"),
+        "unexpected error: {err:?}"
+    );
+    let plugin = host
+        .current_snapshot()
+        .plugin_registry()
+        .get("shell")
+        .expect("shell registered");
+    assert!(
+        !plugin.loaded,
+        "a plugin that failed activation must not be marked resident"
     );
 }
 

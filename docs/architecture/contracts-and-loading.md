@@ -110,7 +110,7 @@ loader 会把插件状态归一为：
 
 - 校验总插件数和节点数是否超出 `LoaderBudget`。
 - 读取 artifact index。
-- 按拓扑顺序逐个加载插件。
+- 按拓扑顺序逐个**注册**插件（不打开 dylib）。
 - 对每个插件做：
   - 父插件状态检查
   - ABI kind 校验
@@ -118,9 +118,27 @@ loader 会把插件状态归一为：
   - metadata 与 index 的 ABI 指纹比对
   - artifact 文件存在性与 `sha256` 校验
   - dylib：`target_triple` 与宿主平台预检（不匹配 → `AbiMismatch`，不尝试 dlopen）
-  - dylib 固定符号加载（失败 → `SymbolMissing`，不回落 cached docs）或 JSON artifact 反序列化
-  - runtime 导出的 docs / 指纹再次校验
+  - JSON artifact 反序列化（JSON 没有镜像可映射，注册即视为已加载）
+  - dylib 节点表来自清单：`plugins/<plugin_path>/docs/agent/interfaces.json`
+    （缺失时回退 index entry 的 cached docs），**不 dlopen 读 docs**
 - 把结果写入 `PluginRegistry`、`NodeRegistry` 和 `RuntimeContext`
+
+**注册与激活分离**：dylib 插件注册为 `load_result = Loaded` 但 `loaded == false`，
+boot 阶段一次 `dlopen` 都没有。第一次调用（`invoke_plugin` / `execute_target` /
+`PluginInvoker::invoke` / supervisor 重启）才走
+`plugin::invoke::ensure_plugin_loaded()`：按 plugin_path 取加载锁 → dlopen →
+校验 ABI 指纹、docs 节点数（不一致则拒绝，错误文本含"清单声明 N / 库里有 M"）
+与完整 docs 契约 → 保留句柄并置 `loaded = true`。并发首次调用只会加载一次。
+
+**空闲卸载**：后台 supervisor 循环按 `CORDIS_PLUGIN_IDLE_UNLOAD_SECS`
+（默认 900 秒，`0` 关闭）回收 `loaded` 且 `now - last_used > 阈值` 的插件，条件是
+未被 pin、不是 startup 服务节点、无任务租约、`_cordis_live_service_threads == 0`；
+卸载走既有 `unload_plugin_library`（join → retention）。`startup_invoke.json`
+里的服务插件在注册表里标记 `pinned = true`，启动即加载且永不被空闲卸载。
+
+**语义变化**：dylib 的 docs 不再在 boot 阶段从产物回读并 auto-heal——清单是注册
+唯一来源，清单与库不一致会在首次调用时被拒绝，而不是被静默"治愈"。JSON artifact
+的 docs-drift auto-heal 保持不变（JSON 本来就在加载时完整读取）。
 
 required 子插件失败后，`Loader::propagate_parent_failure()` 会沿着 required 父链向上标记 `InitFailed`，直到遇到第一个非 required 父边为止。
 
@@ -129,9 +147,13 @@ required 子插件失败后，`Loader::propagate_parent_failure()` 会沿着 req
 当前运行时支持两种实例化方式：
 
 - dylib：
-  - 通过 [plugin/dynamic.rs](../../crates/cordis-runtime/src/plugin/dynamic.rs) 打开动态库。
+  - boot 只登记清单；首次调用才通过
+    [plugin/dynamic.rs](../../crates/cordis-runtime/src/plugin/dynamic.rs) 打开动态库。
   - 读取固定符号 `cordis_plugin_api_rust_v2`。
   - 通过 `abi_fingerprint()`、`docs()`、`handle()` 与插件交互。
+  - 已激活的镜像常驻，空闲超过阈值后由 `unload_plugin_library` 回收
+    （只对声明 `allow_plugin_unload!()` 的插件真正 `dlclose`，其余按既有安全
+    策略保留映射）。
 - JSON artifact：
   - 直接读入 `PluginArtifact`。
   - 可携带 `exports`，也可携带 `execution = process` 描述。
@@ -147,7 +169,9 @@ required 子插件失败后，`Loader::propagate_parent_failure()` 会沿着 req
 
 [plugin/registry.rs](../../crates/cordis-runtime/src/plugin/registry.rs) 是 runtime 的基础索引：
 
-- `PluginRegistry` 存插件级状态、父路径、required 标记、grants、docs、artifact_path。
+- `PluginRegistry` 存插件级状态、父路径、required 标记、grants、docs、
+  artifact_path，以及 `loaded`（镜像是否已 dlopen）和 `pinned`（startup 服务，
+  永不空闲卸载）两个生命周期标记。
 - `NodeRegistry` 以 `plugin_path::node_id` 的 FQN 维护节点唯一性。
 
 注册表是后续文档查询、图导出和调用分发的共同输入。

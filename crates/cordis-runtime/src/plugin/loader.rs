@@ -20,6 +20,7 @@ use crate::plugin::registry::{NodeRegistry, PluginRegistry};
 use crate::service::doc_registry::DocRegistry;
 use crate::service::graph_registry::GraphRegistry;
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -422,70 +423,44 @@ impl Loader {
                 }
             }
 
-            // For dylib artifacts, extract docs from the .so and compare
-            // against the cached index entry.
-            //
-            // P2-34 follow-up: the target-triple precheck above already
-            // rejected architecture-mismatched dylibs, so a failure here —
-            // dlopen error, missing symbol, or unparseable docs payload —
-            // is a genuine artifact fault. Marking the plugin "loaded"
-            // anyway (the previous fallback-to-cached-docs behavior) hid
-            // broken artifacts until first invoke; mark it unavailable
-            // instead. The Ok path keeps the docs-drift auto-heal: a
-            // readable dylib's docs are ground truth over the cache.
-            if !matches!(entry.artifact_kind, ArtifactKind::Json) {
-                match crate::plugin::artifact::read_plugin_docs(&artifact_path) {
-                    Ok(dylib_docs) => {
-                        if dylib_docs != entry.docs {
-                            docs_drift.push((plugin_path.clone(), dylib_docs.clone()));
-                            effective_docs = Some(dylib_docs);
-                        }
-                    }
-                    Err(err) => {
-                        plugin_registry.insert_unavailable(
-                            plugin_path.clone(),
-                            entry.parent.clone(),
-                            entry.required,
-                            entry.grants_from_parent.iter().cloned().collect(),
-                            PluginUnavailableReason::SymbolMissing,
-                            vec![format!(
-                                "read_plugin_docs({}) failed: {err}",
-                                artifact_path.display()
-                            )],
-                        );
-                        context.set_plugin_state(
-                            plugin_path,
-                            PluginLoadResult::Unavailable(PluginUnavailableReason::SymbolMissing),
-                        );
-                        metrics.plugin_unavailable_total += 1;
-                        metrics.dylib_no_fallback_total += 1;
-                        let blocked = self.propagate_parent_failure(
-                            entry,
-                            &index_map,
-                            &plugin_registry,
-                            &mut node_registry,
-                            &mut context,
-                            started_at,
-                        );
-                        blocked?;
-                        continue;
-                    }
-                }
+            // Dylibs are deliberately NOT opened here. Registration is
+            // manifest-only: the node table comes from `interfaces.json`
+            // (falling back to the index's cached docs), so boot never pays a
+            // `dlopen` per plugin. The first invoke activates the plugin and
+            // validates its ABI fingerprint + docs node count against the
+            // library (see `plugin::invoke::ensure_plugin_loaded`).
+            let docs = match effective_docs {
+                Some(docs) => docs,
+                None => manifest_docs_for(&self.config.plugins_root, plugin_path, entry),
+            };
+            node_registry.register_from_docs(plugin_path, &docs)?;
+            let is_dylib_artifact = matches!(entry.artifact_kind, ArtifactKind::Dylib)
+                || crate::plugin::dynamic::is_dylib_path(&artifact_path);
+            if is_dylib_artifact {
+                plugin_registry.insert_deferred(
+                    plugin_path.clone(),
+                    entry.parent.clone(),
+                    entry.required,
+                    entry.grants_from_parent.iter().cloned().collect(),
+                    docs,
+                    artifact_path,
+                    entry.artifact_kind.clone(),
+                    entry.abi_fingerprint.clone(),
+                    entry.execution.clone(),
+                );
+            } else {
+                plugin_registry.insert_loaded(
+                    plugin_path.clone(),
+                    entry.parent.clone(),
+                    entry.required,
+                    entry.grants_from_parent.iter().cloned().collect(),
+                    docs,
+                    artifact_path,
+                    entry.artifact_kind.clone(),
+                    entry.abi_fingerprint.clone(),
+                    entry.execution.clone(),
+                );
             }
-
-            let docs = effective_docs.as_ref().unwrap_or(&entry.docs);
-            node_registry.register_from_docs(plugin_path, docs)?;
-            plugin_registry.insert_loaded(
-                plugin_path.clone(),
-                entry.parent.clone(),
-                entry.required,
-                entry.grants_from_parent.iter().cloned().collect(),
-                docs.clone(),
-                artifact_path,
-                entry.artifact_kind.clone(),
-                entry.abi_fingerprint.clone(),
-                entry.execution.clone(),
-            );
             context.set_plugin_state(plugin_path, PluginLoadResult::Loaded);
             context.ensure_local_scope(plugin_path);
             for export in &entry.exports {
@@ -660,6 +635,38 @@ impl Loader {
         }
         Ok(())
     }
+}
+
+/// Read a plugin's on-disk docs contract (`docs/agent/interfaces.json`).
+///
+/// This is the manifest half of registration: the node table a plugin claims
+/// is read from the read-only tree the build tooling maintains, never from the
+/// compiled artifact. `None` means the file is absent or unparsable; the caller
+/// falls back to the index entry's cached docs.
+fn read_manifest_docs(plugins_root: &Path, plugin_path: &str) -> Option<PluginDocs> {
+    let plugin_path = crate::plugin::registry::normalize_plugin_path(plugin_path);
+    let path = plugins_root
+        .join(plugin_path.replace('/', std::path::MAIN_SEPARATOR_STR))
+        .join("docs/agent/interfaces.json");
+    let text = fs::read_to_string(&path).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+/// The docs a manifest-registered plugin declares.
+///
+/// JSON artifacts already carry their docs in the index and are read in full at
+/// load time, so their cached entry is authoritative. Dylibs take their node
+/// table from `docs/agent/interfaces.json`, which is what makes registration
+/// possible without `dlopen`.
+fn manifest_docs_for(
+    plugins_root: &Path,
+    plugin_path: &str,
+    entry: &ArtifactIndexEntry,
+) -> PluginDocs {
+    if matches!(entry.artifact_kind, ArtifactKind::Json) {
+        return entry.docs.clone();
+    }
+    read_manifest_docs(plugins_root, plugin_path).unwrap_or_else(|| entry.docs.clone())
 }
 
 pub fn default_loader_config(root: impl AsRef<Path>) -> LoaderConfig {
@@ -2536,37 +2543,79 @@ mod loader_flow_tests {
         Some((src, docs))
     }
 
+    /// Build a one-dylib fixture tree for `src`, returning the loader config
+    /// and the plugin path. `index_docs` is what the index claims; when
+    /// `manifest_docs` is `Some`, it is written to
+    /// `plugins/<path>/docs/agent/interfaces.json`.
+    fn dylib_fixture(
+        src: &Path,
+        index_docs: PluginDocs,
+        manifest_docs: Option<&PluginDocs>,
+    ) -> (TempDir, LoaderConfig, String) {
+        let tmp = TempDir::new().unwrap();
+        let artifacts_dir = tmp.path().join("artifacts");
+        fs::create_dir_all(&artifacts_dir).unwrap();
+        let dst = artifacts_dir.join("expr.dylib");
+        fs::copy(src, &dst).unwrap();
+        let sha = crate::plugin::artifact::sha256_file(&dst).unwrap();
+        let plugin_path = index_docs.plugin_path.clone();
+        let abi = AbiFingerprint {
+            rustc_version: "test".to_string(),
+            target_triple: CORDIS_TARGET.to_string(),
+            crate_hash: "c".to_string(),
+            api_hash: "a".to_string(),
+        };
+        let mut entry = json_entry(&plugin_path, "expr.dylib", &sha, abi, index_docs);
+        entry.artifact_kind = ArtifactKind::Dylib;
+        let index = ArtifactIndex {
+            schema_version: ARTIFACT_INDEX_SCHEMA_VERSION,
+            generated_at: "now".to_string(),
+            topo_order: vec![plugin_path.clone()],
+            entries: vec![entry],
+        };
+        let config = write_index(tmp.path(), &index);
+        if let Some(docs) = manifest_docs {
+            let docs_path = config
+                .plugins_root
+                .join(plugin_path.replace('/', std::path::MAIN_SEPARATOR_STR))
+                .join("docs/agent/interfaces.json");
+            fs::create_dir_all(docs_path.parent().unwrap()).unwrap();
+            fs::write(&docs_path, serde_json::to_string_pretty(docs).unwrap()).unwrap();
+        }
+        (tmp, config, plugin_path)
+    }
+
+    // A dylib plugin is registered from the manifest: Loaded (its node table is
+    // known) but `loaded == false`, i.e. no `dlopen` happened at boot.
     #[test]
-    fn load_real_dylib_reads_docs_and_registers() {
-        // Uses the arm64 fixture dylib on macOS; gated on fixture availability +
-        // loadability (triple match) via a single probe. This drives the dylib
-        // Ok branch end-to-end.
+    fn load_real_dylib_registers_deferred_without_dlopen() {
         for (src, real_docs) in host_native_fixture_docs("expr").into_iter() {
-            let tmp = TempDir::new().unwrap();
-            let artifacts_dir = tmp.path().join("artifacts");
-            fs::create_dir_all(&artifacts_dir).unwrap();
-            let dst = artifacts_dir.join("expr.dylib");
-            fs::copy(&src, &dst).unwrap();
-            let sha = crate::plugin::artifact::sha256_file(&dst).unwrap();
-            let plugin_path = real_docs.plugin_path.clone();
-            let abi = AbiFingerprint {
-                rustc_version: "test".to_string(),
-                target_triple: CORDIS_TARGET.to_string(),
-                crate_hash: "c".to_string(),
-                api_hash: "a".to_string(),
-            };
-            let mut entry = json_entry(&plugin_path, "expr.dylib", &sha, abi, real_docs);
-            entry.artifact_kind = ArtifactKind::Dylib;
-            let index = ArtifactIndex {
-                schema_version: ARTIFACT_INDEX_SCHEMA_VERSION,
-                generated_at: "now".to_string(),
-                topo_order: vec![plugin_path.clone()],
-                entries: vec![entry],
-            };
-            let config = write_index(tmp.path(), &index);
+            let (_tmp, config, plugin_path) = dylib_fixture(&src, real_docs.clone(), None);
             let out = Loader::new(config).load().unwrap();
             let state = out.plugin_registry.get(&plugin_path).unwrap();
             assert_eq!(state.load_result, PluginLoadResult::Loaded);
+            assert!(!state.loaded, "boot must not dlopen the dylib");
+            assert_eq!(state.docs.as_ref(), Some(&real_docs));
+            assert_eq!(out.node_registry.len(), real_docs.nodes.len());
+        }
+    }
+
+    // `plugins/<path>/docs/agent/interfaces.json` is the node-table source: a
+    // stale index entry must not win over the on-disk manifest docs.
+    #[test]
+    fn load_real_dylib_prefers_interfaces_json_over_index_docs() {
+        for (src, real_docs) in host_native_fixture_docs("expr").into_iter() {
+            let mut index_docs = real_docs.clone();
+            index_docs.system_hint = Some("STALE-INDEX".to_string());
+            let mut manifest_docs = real_docs.clone();
+            manifest_docs.system_hint = Some("FROM-INTERFACES".to_string());
+            let (_tmp, config, plugin_path) = dylib_fixture(&src, index_docs, Some(&manifest_docs));
+            let out = Loader::new(config).load().unwrap();
+            let state = out.plugin_registry.get(&plugin_path).unwrap();
+            assert_eq!(
+                state.docs.as_ref().and_then(|d| d.system_hint.as_deref()),
+                Some("FROM-INTERFACES")
+            );
         }
     }
 
@@ -2596,59 +2645,103 @@ mod loader_flow_tests {
         ));
     }
 
+    // Docs drift is still auto-healed for JSON artifacts: the artifact is read
+    // in full at load time, so its docs win over the index cache and both the
+    // index and `interfaces.json` are rewritten.
     #[test]
-    fn load_real_dylib_docs_drift_autoheals() {
-        // Index entry docs differ from the dylib's real docs → the dylib Ok
-        // branch pushes a docs-drift entry and auto-heals. Gated on a single
-        // fixture-loadable probe.
-        for (src, real_docs) in host_native_fixture_docs("expr").into_iter() {
-            let tmp = TempDir::new().unwrap();
-            let artifacts_dir = tmp.path().join("artifacts");
-            fs::create_dir_all(&artifacts_dir).unwrap();
-            let dst = artifacts_dir.join("expr.dylib");
-            fs::copy(&src, &dst).unwrap();
-            let sha = crate::plugin::artifact::sha256_file(&dst).unwrap();
-            let plugin_path = real_docs.plugin_path.clone();
-            let abi = AbiFingerprint {
-                rustc_version: "test".to_string(),
-                target_triple: CORDIS_TARGET.to_string(),
-                crate_hash: "c".to_string(),
-                api_hash: "a".to_string(),
-            };
-            // Stale index docs: mutate system_hint so they differ from the
-            // artifact's real docs, forcing drift.
-            let mut stale = real_docs.clone();
-            stale.system_hint = Some("STALE-HINT-WILL-BE-HEALED".to_string());
-            let mut entry = json_entry(&plugin_path, "expr.dylib", &sha, abi, stale);
-            entry.artifact_kind = ArtifactKind::Dylib;
-            let index = ArtifactIndex {
-                schema_version: ARTIFACT_INDEX_SCHEMA_VERSION,
-                generated_at: "now".to_string(),
-                topo_order: vec![plugin_path.clone()],
-                entries: vec![entry],
-            };
-            let config = write_index(tmp.path(), &index);
-            let index_path = config.artifact_index_path.clone();
-            let out = Loader::new(config).load().unwrap();
-            let state = out.plugin_registry.get(&plugin_path).unwrap();
-            assert_eq!(state.load_result, PluginLoadResult::Loaded);
-            // Effective docs are the dylib's real docs (drift healed).
-            assert_eq!(
-                state.docs.as_ref().unwrap().system_hint,
-                real_docs.system_hint
-            );
-            // Index on disk rewritten to the healed docs.
-            let rewritten = load_artifact_index(&index_path).unwrap();
-            assert_eq!(rewritten.entries[0].docs.system_hint, real_docs.system_hint);
-        }
+    fn load_json_docs_drift_autoheals_index_and_interfaces() {
+        let tmp = TempDir::new().unwrap();
+        let artifacts_dir = tmp.path().join("artifacts");
+        fs::create_dir_all(&artifacts_dir).unwrap();
+        let abi = abi_host("crate_v1", "api_v2");
+        let mut fresh = docs("alpha");
+        fresh.system_hint = Some("FRESH".to_string());
+        let artifact = PluginArtifact {
+            plugin_path: "alpha".to_string(),
+            abi_fingerprint: abi.clone(),
+            docs: fresh.clone(),
+            exports: Vec::new(),
+            execution: None,
+        };
+        let (rel, sha) = write_json_artifact(&artifacts_dir, "alpha.json", &artifact);
+        let mut stale = fresh.clone();
+        stale.system_hint = Some("STALE".to_string());
+        let index = ArtifactIndex {
+            schema_version: ARTIFACT_INDEX_SCHEMA_VERSION,
+            generated_at: "now".to_string(),
+            topo_order: vec!["alpha".to_string()],
+            entries: vec![json_entry("alpha", &rel, &sha, abi, stale)],
+        };
+        let config = write_index(tmp.path(), &index);
+        let index_path = config.artifact_index_path.clone();
+        let interfaces = config.plugins_root.join("alpha/docs/agent/interfaces.json");
+        let out = Loader::new(config).load().unwrap();
+        let state = out.plugin_registry.get("alpha").unwrap();
+        assert_eq!(
+            state.docs.as_ref().and_then(|d| d.system_hint.as_deref()),
+            Some("FRESH")
+        );
+        let rewritten = load_artifact_index(&index_path).unwrap();
+        assert_eq!(
+            rewritten.entries[0].docs.system_hint.as_deref(),
+            Some("FRESH")
+        );
+        let written: PluginDocs =
+            serde_json::from_str(&fs::read_to_string(&interfaces).unwrap()).unwrap();
+        assert_eq!(written.system_hint.as_deref(), Some("FRESH"));
     }
 
+    // --- read_manifest_docs --------------------------------------------------
+
     #[test]
-    fn load_dylib_docs_read_failure_symbol_missing() {
-        // A file with the host target triple (so it passes the triple
-        // precheck) but invalid dylib bytes fails `read_plugin_docs`'s dlopen
-        // deterministically → SymbolMissing branch. The plugin is `required`
-        // with a parent so the parent-failure propagation path also runs.
+    fn read_manifest_docs_reads_the_plugin_interfaces_file() {
+        let tmp = TempDir::new().unwrap();
+        let docs_path = tmp.path().join("alpha/docs/agent/interfaces.json");
+        fs::create_dir_all(docs_path.parent().unwrap()).unwrap();
+        let mut expected = docs("alpha");
+        expected.system_hint = Some("MANIFEST".to_string());
+        fs::write(&docs_path, serde_json::to_string(&expected).unwrap()).unwrap();
+
+        let read = read_manifest_docs(tmp.path(), "alpha").expect("manifest docs");
+        assert_eq!(read, expected);
+        // A path spelling with a leading slash resolves to the same file.
+        assert_eq!(read_manifest_docs(tmp.path(), "/alpha"), Some(expected));
+
+        // Missing file and unparsable file are both `None` (the caller falls
+        // back to the index entry's cached docs).
+        assert_eq!(read_manifest_docs(tmp.path(), "missing"), None);
+        fs::write(&docs_path, b"{ not json").unwrap();
+        assert_eq!(read_manifest_docs(tmp.path(), "alpha"), None);
+    }
+
+    // JSON artifacts keep their cached index docs: they are read in full at
+    // load time, so the interfaces file is not consulted.
+    #[test]
+    fn manifest_docs_for_uses_index_docs_for_json_artifacts() {
+        let tmp = TempDir::new().unwrap();
+        let cached = docs("alpha");
+        let entry = json_entry(
+            "alpha",
+            "alpha.json",
+            &"0".repeat(64),
+            abi_host("c", "a"),
+            cached.clone(),
+        );
+        // Even a conflicting interfaces file is ignored for JSON artifacts.
+        let docs_path = tmp.path().join("alpha/docs/agent/interfaces.json");
+        fs::create_dir_all(docs_path.parent().unwrap()).unwrap();
+        let mut conflicting = docs("alpha");
+        conflicting.system_hint = Some("IGNORED".to_string());
+        fs::write(&docs_path, serde_json::to_string(&conflicting).unwrap()).unwrap();
+        assert_eq!(manifest_docs_for(tmp.path(), "alpha", &entry), cached);
+    }
+
+    // A dylib whose bytes are not loadable at all still boots: registration
+    // reads the manifest, and the broken image only surfaces at first invoke.
+    // This is the direct proof that boot performs no `dlopen` — the old code
+    // failed the whole load on these bytes.
+    #[test]
+    fn load_broken_dylib_boots_deferred_without_dlopen() {
         let tmp = TempDir::new().unwrap();
         let artifacts_dir = tmp.path().join("artifacts");
         fs::create_dir_all(&artifacts_dir).unwrap();
@@ -2658,19 +2751,6 @@ mod loader_flow_tests {
             crate_hash: "c".to_string(),
             api_hash: "a".to_string(),
         };
-
-        // A valid JSON parent so the child's propagation has a real target.
-        let parent_artifact = PluginArtifact {
-            plugin_path: "parent".to_string(),
-            abi_fingerprint: abi.clone(),
-            docs: docs("parent"),
-            exports: Vec::new(),
-            execution: None,
-        };
-        let (prel, psha) = write_json_artifact(&artifacts_dir, "parent.json", &parent_artifact);
-        let parent_entry = json_entry("parent", &prel, &psha, abi.clone(), docs("parent"));
-
-        // Broken dylib child.
         let broken = artifacts_dir.join("broken.dylib");
         fs::write(&broken, b"this is not a valid mach-o or elf dylib").unwrap();
         let sha = crate::plugin::artifact::sha256_file(&broken).unwrap();
@@ -2688,21 +2768,18 @@ mod loader_flow_tests {
         let index = ArtifactIndex {
             schema_version: ARTIFACT_INDEX_SCHEMA_VERSION,
             generated_at: "now".to_string(),
-            topo_order: vec!["parent".to_string(), "parent/child".to_string()],
-            entries: vec![parent_entry, child],
+            topo_order: vec!["parent/child".to_string()],
+            entries: vec![child],
         };
         let config = write_index(tmp.path(), &index);
         let out = Loader::new(config).load().unwrap();
-        assert!(matches!(
-            out.plugin_registry.get("parent/child").unwrap().load_result,
-            PluginLoadResult::Unavailable(PluginUnavailableReason::SymbolMissing)
-        ));
-        // required child failure propagates the parent to InitFailed.
-        assert!(matches!(
-            out.plugin_registry.get("parent").unwrap().load_result,
-            PluginLoadResult::Unavailable(PluginUnavailableReason::InitFailed)
-        ));
-        assert_eq!(out.metrics.dylib_no_fallback_total, 1);
+        let state = out.plugin_registry.get("parent/child").unwrap();
+        assert_eq!(state.load_result, PluginLoadResult::Loaded);
+        assert!(!state.loaded);
+        // No dylib was opened, so nothing was rejected or counted as a
+        // fallback at load time.
+        assert_eq!(out.metrics.dylib_no_fallback_total, 0);
+        assert_eq!(out.metrics.plugin_unavailable_total, 0);
     }
 }
 

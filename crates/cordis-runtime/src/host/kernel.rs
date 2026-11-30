@@ -118,10 +118,11 @@ impl RuntimeKernel {
             last_plugin_iteration: last_plugin_iteration
                 .as_ref()
                 .map(plugin_iteration_status_from_result),
-            // The host fills this in `RuntimeHost::kernel_status`; the kernel
-            // alone has no service supervisor to ask, and must not invent
-            // health it cannot observe.
+            // The host fills these in `RuntimeHost::kernel_status`; the kernel
+            // alone has no service supervisor or plugin registry to ask, and
+            // must not invent health it cannot observe.
             services: Vec::new(),
+            plugins: Vec::new(),
         }
     }
 

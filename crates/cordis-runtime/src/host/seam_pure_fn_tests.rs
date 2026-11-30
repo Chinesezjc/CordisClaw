@@ -420,6 +420,8 @@ fn plugin_change_reasons_reports_each_diff_field() {
         abi_fingerprint: None,
         execution: None,
         fingerprint_diff: Vec::new(),
+        loaded: true,
+        pinned: false,
     };
     // No changes -> empty reasons.
     assert!(plugin_change_reasons(&base, &base).is_empty());

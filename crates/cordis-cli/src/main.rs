@@ -898,17 +898,22 @@ fn run_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 }
             );
         }
-        // Watch what startup just invoked. This is the in-process recovery
-        // path: a service thread that dies is re-invoked here, not by a
-        // systemd restart (which would drop every live session).
-        if host.start_service_supervisor(
-            cordis_runtime::service::supervisor::ServiceSupervisorConfig::default(),
-        ) {
-            eprintln!(
-                "[supervisor] watching {} service(s)",
-                host.service_entries().len()
-            );
-        }
+    }
+
+    // The supervisor loop always runs: besides restarting a dead service it
+    // also drives idle plugin unloading (`CORDIS_PLUGIN_IDLE_UNLOAD_SECS`).
+    // Without it, `--no-startup-invoke` (tests, ops) would never release an
+    // activated plugin again. This is the in-process recovery path: a service
+    // thread that dies is re-invoked here, not by a systemd restart (which
+    // would drop every live session).
+    if host.start_service_supervisor(
+        cordis_runtime::service::supervisor::ServiceSupervisorConfig::default(),
+    ) {
+        eprintln!(
+            "[supervisor] watching {} service(s), idle unload {}s",
+            host.service_entries().len(),
+            cordis_runtime::plugin::lifecycle::idle_unload_secs_from_env(),
+        );
     }
 
     // Use rustyline for readline-like editing: history, cursor movement, etc.

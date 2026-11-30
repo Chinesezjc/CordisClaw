@@ -399,3 +399,119 @@ fn snapshot_gc_leaves_a_directory_it_cannot_list_untouched() {
         "the unlistable directory must be left in place"
     );
 }
+
+// ─────────── registration/activation separation (host wiring) ───────────
+
+/// Startup invocations pin their service plugins, and the pin survives the
+/// registry rebuild a full reload performs.
+#[test]
+#[serial]
+fn startup_invocations_pin_service_plugins_across_reload() {
+    let (_temp, fixtures) = fixture_tree(&[("svc", &["svc_serve"])]);
+    let host = RuntimeHost::boot(&fixtures).expect("boot");
+    let before = host.current_snapshot();
+    assert!(!before.plugin_registry().get("svc").expect("svc").pinned);
+
+    host.set_startup_invocations(vec![StartupInvocation {
+        plugin_path: "svc".to_string(),
+        node_id: "svc_serve".to_string(),
+        payload: "{}".to_string(),
+    }]);
+    assert!(
+        host.current_snapshot()
+            .plugin_registry()
+            .get("svc")
+            .expect("svc")
+            .pinned
+    );
+
+    // A full reload builds a new registry from the manifest; the pin has to be
+    // re-applied or the idle reaper could unload a live service.
+    host.reload("/").expect("reload");
+    assert!(
+        host.current_snapshot()
+            .plugin_registry()
+            .get("svc")
+            .expect("svc after reload")
+            .pinned
+    );
+}
+
+/// Both status surfaces expose `loaded` / `pinned` per plugin, and the last-used
+/// clock advances when a plugin is invoked.
+#[test]
+#[serial]
+fn status_surfaces_expose_plugin_lifecycle() {
+    let (_temp, fixtures) = fixture_tree(&[("svc", &["svc_serve"])]);
+    let host = RuntimeHost::boot(&fixtures).expect("boot");
+    host.set_startup_invocations(vec![StartupInvocation {
+        plugin_path: "svc".to_string(),
+        node_id: "svc_serve".to_string(),
+        payload: "{}".to_string(),
+    }]);
+
+    // A JSON artifact has no image to map, so it is registered loaded; its
+    // startup pin is what must show up here.
+    let status = host.kernel_status();
+    let entry = status
+        .plugins
+        .iter()
+        .find(|plugin| plugin.plugin_path == "svc")
+        .expect("svc in kernel status");
+    assert!(entry.loaded);
+    assert!(entry.pinned);
+    assert_eq!(entry.last_used_elapsed_ms, None);
+
+    // Invoking it marks a last-used timestamp (the invocation itself fails
+    // because the JSON artifact declares no execution strategy).
+    let _ = host.invoke("svc", "svc_serve", "{}".to_string());
+    let status = host.kernel_status();
+    let entry = status
+        .plugins
+        .iter()
+        .find(|plugin| plugin.plugin_path == "svc")
+        .expect("svc in kernel status");
+    assert!(entry.last_used_elapsed_ms.is_some());
+
+    // The control-socket status carries the same per-plugin view.
+    let host_status = host.status();
+    let entry = host_status
+        .plugins
+        .iter()
+        .find(|plugin| plugin.plugin_path == "svc")
+        .expect("svc in host status");
+    assert!(entry.pinned);
+}
+
+/// The reaper's service list comes from the startup invocations, and a `0`
+/// threshold disables unloading entirely.
+#[test]
+#[serial]
+fn reaper_uses_startup_invocations_and_honours_zero() {
+    let (_temp, fixtures) = fixture_tree(&[("svc", &["svc_serve"]), ("other", &["other_node"])]);
+    let host = RuntimeHost::boot(&fixtures).expect("boot");
+    host.set_startup_invocations(vec![StartupInvocation {
+        plugin_path: "other".to_string(),
+        node_id: "other_node".to_string(),
+        payload: "{}".to_string(),
+    }]);
+    // Drop the pin to prove the *service list itself* protects the plugin, not
+    // only the `pinned` flag applied from the same list.
+    assert!(host
+        .current_snapshot()
+        .plugin_registry()
+        .set_pinned("other", false));
+
+    // `other` is skipped as a service plugin; `svc` is skipped because a JSON
+    // artifact has no held handle / thread contract to prove zero live threads.
+    assert!(host.reap_idle_plugins_once(1).is_empty());
+
+    // `0` disables the reaper: even a plugin that would otherwise qualify is
+    // left resident.
+    std::env::set_var(crate::plugin::lifecycle::IDLE_UNLOAD_ENV, "0");
+    assert_eq!(crate::plugin::lifecycle::idle_unload_secs_from_env(), 0);
+    assert!(host
+        .reap_idle_plugins_once(crate::plugin::lifecycle::idle_unload_secs_from_env())
+        .is_empty());
+    std::env::remove_var(crate::plugin::lifecycle::IDLE_UNLOAD_ENV);
+}

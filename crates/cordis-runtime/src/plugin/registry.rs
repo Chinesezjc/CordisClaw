@@ -21,6 +21,27 @@ pub struct RegisteredPlugin {
     pub abi_fingerprint: Option<AbiFingerprint>,
     pub execution: Option<PluginExecution>,
     pub fingerprint_diff: Vec<String>,
+    /// Whether this plugin's executable image has been brought into the
+    /// process (`dlopen`) in this snapshot.
+    ///
+    /// Registration and activation are separate: the loader builds the node
+    /// table from the read-only manifest (`artifacts/index.json` +
+    /// `plugins/<path>/docs/agent/interfaces.json`) without opening a single
+    /// dylib, so a 300-plugin tree boots in manifest-read time instead of
+    /// paying 300 `dlopen`s (and 300 resident images). The first invoke of a
+    /// deferred entry loads it, validates the ABI fingerprint and the docs node
+    /// count against the library, and only then sets this flag.
+    ///
+    /// JSON/process artifacts and the kernel's builtin entry are `true` from
+    /// birth: there is no image to map.
+    pub loaded: bool,
+    /// Startup-invoked service plugin (`fixtures/startup_invoke.json`).
+    ///
+    /// Pinned plugins are loaded eagerly at startup and are **never**
+    /// idle-unloaded: a service that stopped accepting events because its
+    /// dylib was reaped would be exactly the silent outage the supervisor
+    /// exists to prevent.
+    pub pinned: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -85,7 +106,7 @@ pub struct NodeRegistry {
 impl PluginRegistry {
     // 装载登记的全部字段一次性写入；拆结构体只是把 10 个参数换成 10 个字段赋值，不减少调用点耦合。
     #[expect(clippy::too_many_arguments)]
-    pub fn insert_loaded(
+    fn insert_registered(
         &self,
         plugin_path: String,
         parent: Option<String>,
@@ -96,6 +117,7 @@ impl PluginRegistry {
         artifact_kind: ArtifactKind,
         abi_fingerprint: AbiFingerprint,
         execution: Option<PluginExecution>,
+        loaded: bool,
     ) {
         // Store under the canonical spelling too: a `get` for `/qq` now hits,
         // and a later `mark_runtime_unavailable("/qq")` must be able to find
@@ -119,8 +141,111 @@ impl PluginRegistry {
                     abi_fingerprint: Some(abi_fingerprint),
                     execution,
                     fingerprint_diff: Vec::new(),
+                    loaded,
+                    pinned: false,
                 },
             );
+    }
+
+    /// Register a plugin whose executable image is **already resident**.
+    ///
+    /// Used for JSON/process artifacts (nothing to map), the kernel's builtin
+    /// entry, and by tests that hand-build a live registry. A dylib plugin
+    /// registered by the loader goes through [`Self::insert_deferred`] instead.
+    #[expect(clippy::too_many_arguments)]
+    pub fn insert_loaded(
+        &self,
+        plugin_path: String,
+        parent: Option<String>,
+        required: bool,
+        grants_from_parent: BTreeSet<String>,
+        docs: PluginDocs,
+        artifact_path: PathBuf,
+        artifact_kind: ArtifactKind,
+        abi_fingerprint: AbiFingerprint,
+        execution: Option<PluginExecution>,
+    ) {
+        self.insert_registered(
+            plugin_path,
+            parent,
+            required,
+            grants_from_parent,
+            docs,
+            artifact_path,
+            artifact_kind,
+            abi_fingerprint,
+            execution,
+            true,
+        );
+    }
+
+    /// Register a plugin from the manifest **without** opening its artifact.
+    ///
+    /// The node table (`docs`), the artifact path, its kind and the expected
+    /// ABI fingerprint all come from the read-only manifest; `loaded` starts
+    /// `false`, so no dylib is mapped until the first invoke calls
+    /// `plugin::invoke::ensure_plugin_loaded`.
+    #[expect(clippy::too_many_arguments)]
+    pub fn insert_deferred(
+        &self,
+        plugin_path: String,
+        parent: Option<String>,
+        required: bool,
+        grants_from_parent: BTreeSet<String>,
+        docs: PluginDocs,
+        artifact_path: PathBuf,
+        artifact_kind: ArtifactKind,
+        abi_fingerprint: AbiFingerprint,
+        execution: Option<PluginExecution>,
+    ) {
+        self.insert_registered(
+            plugin_path,
+            parent,
+            required,
+            grants_from_parent,
+            docs,
+            artifact_path,
+            artifact_kind,
+            abi_fingerprint,
+            execution,
+            false,
+        );
+    }
+
+    /// Whether `plugin_path`'s image is currently resident.
+    ///
+    /// A miss is `false`: an unregistered plugin has nothing loaded.
+    pub fn is_loaded(&self, plugin_path: &str) -> bool {
+        let normalized = normalize_plugin_path(plugin_path);
+        self.plugins
+            .read()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .get(&normalized)
+            .is_some_and(|plugin| plugin.loaded)
+    }
+
+    /// Set the residency flag for `plugin_path`. Returns `false` when the
+    /// plugin is not registered.
+    pub fn set_loaded(&self, plugin_path: &str, loaded: bool) -> bool {
+        self.with_entry(plugin_path, |plugin| plugin.loaded = loaded)
+    }
+
+    /// Mark `plugin_path` as a startup service the idle reaper must never
+    /// unload. Returns `false` when the plugin is not registered.
+    pub fn set_pinned(&self, plugin_path: &str, pinned: bool) -> bool {
+        self.with_entry(plugin_path, |plugin| plugin.pinned = pinned)
+    }
+
+    /// Mutate the entry registered under the canonical spelling of
+    /// `plugin_path`, reporting whether it existed.
+    fn with_entry(&self, plugin_path: &str, mutate: impl FnOnce(&mut RegisteredPlugin)) -> bool {
+        let normalized = normalize_plugin_path(plugin_path);
+        self.plugins
+            .write()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .get_mut(&normalized)
+            .map(mutate)
+            .is_some()
     }
 
     pub fn insert_unavailable(
@@ -150,6 +275,8 @@ impl PluginRegistry {
                     abi_fingerprint: None,
                     execution: None,
                     fingerprint_diff,
+                    loaded: false,
+                    pinned: false,
                 },
             );
     }
@@ -169,6 +296,7 @@ impl PluginRegistry {
             plugin.abi_fingerprint = None;
             plugin.execution = None;
             plugin.fingerprint_diff.clear();
+            plugin.loaded = false;
         }
     }
 
@@ -225,6 +353,10 @@ impl PluginRegistry {
             plugin.docs = Some(docs);
             plugin.abi_fingerprint = Some(abi_fingerprint);
             plugin.fingerprint_diff = Vec::new();
+            // The reload validated the artifact it points at, but that image
+            // is not mapped: the next invoke re-enters the lazy-load gate and
+            // validates the freshly staged dylib before running it.
+            plugin.loaded = false;
             if artifact_path.is_some() {
                 plugin.artifact_path = artifact_path;
             }
@@ -632,6 +764,60 @@ mod tests {
         );
     }
 
+    // Registration vs activation: a deferred entry is `Loaded` (its node table
+    // is known) but not resident, and every mutator that points an entry at a
+    // new/unusable artifact clears the residency flag.
+    #[test]
+    fn insert_deferred_starts_unloaded_and_mutation_tracks_residency() {
+        let registry = PluginRegistry::default();
+        registry.insert_deferred(
+            "/deferred/one".to_string(),
+            None,
+            true,
+            BTreeSet::new(),
+            sample_docs("deferred/one"),
+            PathBuf::from("/tmp/deferred.so"),
+            ArtifactKind::Dylib,
+            sample_fingerprint(),
+            None,
+        );
+        let entry = registry.get("deferred/one").expect("registered");
+        assert_eq!(entry.plugin_path, "deferred/one");
+        assert!(matches!(entry.load_result, PluginLoadResult::Loaded));
+        assert!(
+            !entry.loaded,
+            "manifest registration must not claim residency"
+        );
+        assert!(!entry.pinned);
+        assert_eq!(entry.docs, Some(sample_docs("deferred/one")));
+
+        assert!(registry.set_loaded("deferred/one", true));
+        assert!(registry.is_loaded("deferred/one"));
+        assert!(registry.set_pinned("/deferred/one", true));
+        assert!(registry.get("deferred/one").expect("entry").pinned);
+        assert!(registry.set_pinned("deferred/one", false));
+        assert!(!registry.get("deferred/one").expect("entry").pinned);
+
+        // A reload repoints the entry at a freshly validated artifact that is
+        // not mapped: residency drops until the next invoke.
+        assert!(registry.reload_plugin_entry(
+            "deferred/one",
+            sample_docs("deferred/one"),
+            sample_fingerprint(),
+        ));
+        assert!(!registry.is_loaded("deferred/one"));
+
+        // A runtime downgrade also drops residency.
+        assert!(registry.set_loaded("deferred/one", true));
+        registry.mark_unavailable("deferred/one", PluginUnavailableReason::InitFailed);
+        assert!(!registry.is_loaded("deferred/one"));
+
+        // Unknown paths are reported, never created.
+        assert!(!registry.set_loaded("deferred/missing", true));
+        assert!(!registry.set_pinned("deferred/missing", true));
+        assert!(!registry.is_loaded("deferred/missing"));
+    }
+
     #[test]
     fn node_registry_is_empty_reflects_len() {
         let mut registry = NodeRegistry::default();
@@ -1022,6 +1208,8 @@ mod mutator_normalization_tests {
             abi_fingerprint: None,
             execution: None,
             fingerprint_diff: Vec::new(),
+            loaded: false,
+            pinned: false,
         });
         let entry = registry
             .get("qq")

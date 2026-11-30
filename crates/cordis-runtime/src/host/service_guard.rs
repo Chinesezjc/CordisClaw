@@ -132,7 +132,31 @@ impl RuntimeHost {
     pub fn kernel_status(&self) -> KernelStatus {
         let mut status = self.kernel.status();
         status.services = self.service_health();
+        status.plugins = self.current_snapshot().plugin_lifecycle_statuses();
         status
+    }
+
+    /// One idle-unload round: release every loaded plugin whose last use is
+    /// older than `idle_secs` and that no task lease, service node, pin or live
+    /// plugin thread still needs. Returns the plugins that were unloaded.
+    ///
+    /// `0` disables idle unloading (the plugin stays resident until a reload or
+    /// process exit). Runs from the supervisor loop, so it shares the same
+    /// cadence as service health probing.
+    pub fn reap_idle_plugins_once(&self, idle_secs: u64) -> Vec<String> {
+        let snapshot = self.current_snapshot();
+        let services: std::collections::BTreeSet<String> = self
+            .startup_invocations
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .iter()
+            .map(|invocation| invocation.plugin_path.clone())
+            .collect();
+        crate::plugin::lifecycle::reap_idle_plugins(
+            snapshot.plugin_registry(),
+            idle_secs,
+            |plugin_path| services.contains(plugin_path),
+        )
     }
 
     /// Start the background supervisor. Returns `false` when one is already
@@ -177,6 +201,9 @@ impl RuntimeHost {
 fn supervisor_loop(host: Arc<RuntimeHost>, config: ServiceSupervisorConfig, stop: Arc<AtomicBool>) {
     while !stop.load(Ordering::SeqCst) {
         host.supervise_services_once(config);
+        // Same cadence as health probing: an idle plugin is only released once
+        // its last use is older than the configured threshold.
+        host.reap_idle_plugins_once(crate::plugin::lifecycle::idle_unload_secs_from_env());
         std::thread::sleep(Duration::from_millis(config.check_interval_ms));
     }
 }

@@ -1,11 +1,14 @@
 use crate::core::error::RuntimeError;
 use crate::core::models::{
-    ArtifactKind, DylibAbiKind, PluginExecution, PluginLoadResult, PluginUnavailableReason,
+    AbiFingerprint, ArtifactKind, DylibAbiKind, PluginDocs, PluginExecution, PluginLoadResult,
+    PluginUnavailableReason,
 };
 use crate::plugin::abi::{PluginRequest, PluginResponse};
+use crate::plugin::artifact::parse_dylib_payload as parse_payload;
 use crate::plugin::dynamic::{is_dylib_path, LoadedDylibApi, UnloadPolicy};
+use crate::plugin::lifecycle;
 use crate::plugin::loader::{default_loader_config, Loader};
-use crate::plugin::registry::PluginRegistry;
+use crate::plugin::registry::{PluginRegistry, RegisteredPlugin};
 use cordis_plugin_sdk::NodeType;
 use libloading;
 use std::collections::HashMap;
@@ -277,6 +280,208 @@ impl PluginInvoker {
     }
 }
 
+/// The manifest-declared contract for one plugin, plus the artifact metadata
+/// the invoke path needs to run it.
+///
+/// Produced by [`ensure_plugin_loaded`], which is the single place that reads
+/// the registry entry's `docs` / `artifact_path` / `artifact_kind` and (on the
+/// first call) activates the dylib. Keeping the extraction there means the
+/// invoke body never has to re-derive it.
+pub(crate) struct PluginContract {
+    docs: PluginDocs,
+    artifact_path: PathBuf,
+    artifact_kind: ArtifactKind,
+    execution: Option<PluginExecution>,
+    abi_fingerprint: Option<AbiFingerprint>,
+    required: bool,
+}
+
+/// Activate `plugin_path` on first use and return its invocation contract.
+///
+/// Registration and activation are deliberately separate: the loader builds
+/// the node table from the read-only manifest (`artifacts/index.json` and
+/// `plugins/<path>/docs/agent/interfaces.json`) without `dlopen`ing anything,
+/// so boot time and resident memory scale with the *manifest*, not with the
+/// number of plugins. This function is the activation gate every invoke entry
+/// point (`invoke_plugin`, `execute_target`, `invoke_registered_plugin`,
+/// `PluginInvoker::invoke`, supervisor restarts) funnels through:
+///
+/// 1. **Fast path** — already `loaded`: return the contract, no lock, no
+///    `dlopen`.
+/// 2. **Slow path** — take the per-plugin load lock (two threads racing on the
+///    first call must load once), re-check under the lock, then:
+///    - `dlopen` the staged artifact;
+///    - compare the exported ABI fingerprint with the manifest's;
+///    - compare the exported docs node **count** with the manifest's (a
+///      mismatch reports both numbers and refuses the call);
+///    - compare the full docs contract (same check the invoke path has always
+///      applied);
+///    - keep the handle mapped (`hold_plugin_library`) and mark the entry
+///      `loaded`, so later calls skip the gate and the idle reaper has
+///      something to unload.
+///
+/// A validation failure marks the plugin runtime-unavailable and refuses the
+/// call: runnable code that disagrees with its manifest is never executed.
+pub(crate) fn ensure_plugin_loaded(
+    plugin_registry: &PluginRegistry,
+    plugin_path: &str,
+    plugin: &RegisteredPlugin,
+) -> Result<PluginContract, RuntimeError> {
+    // Every invoke counts as a use, even the fast path: this is what the idle
+    // reaper compares against.
+    lifecycle::mark_used(plugin_path);
+
+    let docs = plugin
+        .docs
+        .clone()
+        .ok_or_else(|| RuntimeError::PluginDocsNotFound {
+            plugin_path: plugin_path.to_string(),
+        })?;
+    let artifact_path = plugin
+        .artifact_path
+        .clone()
+        .ok_or_else(|| RuntimeError::Invariant {
+            message: format!("loaded plugin missing artifact path: {plugin_path}"),
+        })?;
+    let artifact_kind = plugin
+        .artifact_kind
+        .clone()
+        .ok_or_else(|| RuntimeError::Invariant {
+            message: format!("loaded plugin missing artifact kind: {plugin_path}"),
+        })?;
+    let contract = PluginContract {
+        docs,
+        artifact_path,
+        artifact_kind,
+        execution: plugin.execution.clone(),
+        abi_fingerprint: plugin.abi_fingerprint.clone(),
+        required: plugin.required,
+    };
+
+    if plugin.loaded {
+        return Ok(contract);
+    }
+
+    // JSON/process artifacts have no image to map: they are "loaded" as soon
+    // as their manifest entry exists, and the invoke path reads the file /
+    // spawns the process on every call.
+    let dylib_artifact = matches!(contract.artifact_kind, ArtifactKind::Dylib)
+        || is_dylib_path(&contract.artifact_path);
+    if !dylib_artifact {
+        plugin_registry.set_loaded(plugin_path, true);
+        return Ok(contract);
+    }
+
+    // One lock per plugin path: concurrent first callers of the same plugin
+    // serialise here, different plugins still load in parallel.
+    let load_lock = lifecycle::load_lock(plugin_path);
+    let _load_guard = load_lock
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    // Another thread may have finished the load while we waited for the lock.
+    if plugin_registry.is_loaded(plugin_path) {
+        return Ok(contract);
+    }
+
+    // The manifest always carries an expected fingerprint. A deferred entry
+    // without one is unconstructible through the public constructors; fail
+    // closed before touching the artifact instead of executing unverified code.
+    let expected = contract
+        .abi_fingerprint
+        .as_ref()
+        .ok_or_else(|| RuntimeError::Invariant {
+            message: format!("loaded plugin missing abi_fingerprint: {plugin_path}"),
+        })?;
+    activate_dylib(plugin_registry, plugin_path, &contract, expected)?;
+    Ok(contract)
+}
+
+/// The slow half of [`ensure_plugin_loaded`]: `dlopen`, validate, keep mapped.
+///
+/// Split out so the lock-holding scope is exactly the activation, and so the
+/// validation failures are one flat sequence instead of nested guards.
+fn activate_dylib(
+    plugin_registry: &PluginRegistry,
+    plugin_path: &str,
+    contract: &PluginContract,
+    expected: &AbiFingerprint,
+) -> Result<(), RuntimeError> {
+    let artifact_path = &contract.artifact_path;
+    let mut dylib = match LoadedDylibApi::open(artifact_path) {
+        Ok(dylib) => dylib,
+        Err(err) => {
+            plugin_registry.mark_runtime_unavailable(
+                plugin_path,
+                PluginUnavailableReason::SymbolMissing,
+                vec![err.to_string()],
+            );
+            return Err(err);
+        }
+    };
+
+    // A dylib that fails any contract check has never run `handle`, so no
+    // plugin thread can exist in it: release the mapping instead of retaining
+    // it (the retain policy is for images that *did* run code).
+    let fp_json = (dylib.api().abi_fingerprint)().payload;
+    let actual: AbiFingerprint = parse_payload(artifact_path, &fp_json, "fingerprint")?;
+    if &actual != expected {
+        let diff = expected.diff(&actual);
+        plugin_registry.mark_runtime_unavailable(
+            plugin_path,
+            PluginUnavailableReason::AbiMismatch,
+            diff.clone(),
+        );
+        dylib.release_on_drop();
+        return Err(RuntimeError::AbiMismatch {
+            plugin_path: plugin_path.to_string(),
+            expected: Box::new(expected.clone()),
+            actual: Box::new(actual),
+            fingerprint_diff: diff,
+        });
+    }
+
+    let docs_json = (dylib.api().docs)().payload;
+    let runtime_docs: PluginDocs = parse_payload(artifact_path, &docs_json, "docs")?;
+    let declared = contract.docs.nodes.len();
+    let actual = runtime_docs.nodes.len();
+    if declared != actual {
+        let err = RuntimeError::DocsContract {
+            plugin_path: plugin_path.to_string(),
+            message: format!("manifest declares {declared} node(s), dylib has {actual}"),
+        };
+        plugin_registry.mark_runtime_unavailable(
+            plugin_path,
+            PluginUnavailableReason::ContractViolation,
+            vec![err.to_string()],
+        );
+        dylib.release_on_drop();
+        return Err(err);
+    }
+    if contract.docs != runtime_docs {
+        plugin_registry.mark_runtime_unavailable(
+            plugin_path,
+            PluginUnavailableReason::ContractViolation,
+            vec!["runtime docs mismatch".to_string()],
+        );
+        dylib.release_on_drop();
+        return Err(RuntimeError::PluginUnavailable {
+            plugin_path: plugin_path.to_string(),
+            reason: PluginUnavailableReason::ContractViolation,
+            required: contract.required,
+        });
+    }
+
+    // Validated: keep the image resident so the first call is the only one
+    // that pays for `dlopen` + contract checks, and so the idle reaper has a
+    // handle to release.
+    dylib.set_unload_policy(UnloadPolicy::Retain);
+    hold_plugin_library(plugin_path, dylib);
+    plugin_registry.set_loaded(plugin_path, true);
+    lifecycle::note_plugin_loaded(plugin_path);
+    eprintln!("[plugin] loaded {plugin_path} on first use ({declared} node(s))");
+    Ok(())
+}
+
 pub fn invoke_registered_plugin(
     plugin_registry: &PluginRegistry,
     plugin_path: &str,
@@ -323,36 +528,28 @@ pub fn invoke_registered_plugin_with_settings(
         }
     }
 
-    let docs = plugin
-        .docs
-        .as_ref()
-        .ok_or_else(|| RuntimeError::PluginDocsNotFound {
-            plugin_path: plugin_path.to_string(),
-        })?;
-    if !docs.nodes.iter().any(|node| node.id == node_id) {
+    // Registration/activation split: the manifest registered this plugin's
+    // nodes without opening its dylib. The first call activates it (one
+    // `dlopen` under a per-plugin lock) and validates the library against the
+    // manifest before anything is executed.
+    let contract = ensure_plugin_loaded(plugin_registry, plugin_path, &plugin)?;
+
+    if !contract.docs.nodes.iter().any(|node| node.id == node_id) {
         return Err(RuntimeError::NodeDocsNotFound {
             plugin_path: plugin_path.to_string(),
             node_id: node_id.to_string(),
         });
     }
 
-    let artifact_path = plugin
-        .artifact_path
-        .as_ref()
-        .ok_or_else(|| RuntimeError::Invariant {
-            message: format!("loaded plugin missing artifact path: {plugin_path}"),
-        })?;
+    let artifact_path = &contract.artifact_path;
 
-    let artifact_kind = plugin
-        .artifact_kind
-        .clone()
-        .ok_or_else(|| RuntimeError::Invariant {
-            message: format!("loaded plugin missing artifact kind: {plugin_path}"),
-        })?;
-
-    if !matches!(artifact_kind, ArtifactKind::Dylib) && !is_dylib_path(artifact_path) {
-        let execution = plugin.execution.clone();
-        return invoke_json_artifact(plugin_path, artifact_path, execution, payload);
+    if !matches!(contract.artifact_kind, ArtifactKind::Dylib) && !is_dylib_path(artifact_path) {
+        return invoke_json_artifact(
+            plugin_path,
+            artifact_path,
+            contract.execution.clone(),
+            payload,
+        );
     }
 
     let mut dylib = match LoadedDylibApi::open(artifact_path) {
@@ -383,7 +580,7 @@ pub fn invoke_registered_plugin_with_settings(
     );
 
     let expected_fingerprint =
-        plugin
+        contract
             .abi_fingerprint
             .clone()
             .ok_or_else(|| RuntimeError::Invariant {
@@ -408,7 +605,7 @@ pub fn invoke_registered_plugin_with_settings(
 
     let runtime_docs = serde_json::from_str(&(api.docs)().payload)
         .map_err(|err| dylib_payload_io(artifact_path, "runtime docs parse failed", err))?;
-    if plugin.docs.as_ref() != Some(&runtime_docs) {
+    if contract.docs != runtime_docs {
         plugin_registry.mark_runtime_unavailable(
             plugin_path,
             PluginUnavailableReason::ContractViolation,
@@ -446,7 +643,8 @@ pub fn invoke_registered_plugin_with_settings(
 
     // For Task nodes: look up the Service VTable and start it. Task services
     // run until the reload path stops them, so their dylib stays mapped.
-    let is_task = docs
+    let is_task = contract
+        .docs
         .nodes
         .iter()
         .any(|n| n.id == node_id && n.node_type == NodeType::Task);
@@ -764,7 +962,29 @@ mod loaded_entry_invariant_tests {
             abi_fingerprint: Some(fingerprint()),
             execution: None,
             fingerprint_diff: Vec::new(),
+            loaded: true,
+            pinned: false,
         }
+    }
+
+    // A *deferred* entry (never activated) whose manifest lacks an ABI
+    // fingerprint must fail closed at the activation gate, before `dlopen`.
+    // `insert_deferred` always records one, so this arm is only reachable
+    // through the `insert_raw` test door.
+    #[test]
+    fn deferred_missing_abi_fingerprint_is_invariant() {
+        let registry = PluginRegistry::default();
+        let mut entry = loaded_base("inv/deferred-nofp", "n");
+        entry.loaded = false;
+        entry.abi_fingerprint = None;
+        registry.insert_raw(entry);
+        let err = invoke_registered_plugin(&registry, "inv/deferred-nofp", "n", "{}".to_string())
+            .expect_err("missing abi_fingerprint must be refused before activation");
+        assert!(
+            matches!(&err, RuntimeError::Invariant { message } if message.contains("missing abi_fingerprint") && message.contains("inv/deferred-nofp")),
+            "wrong variant: {err:?}"
+        );
+        assert!(!registry.is_loaded("inv/deferred-nofp"));
     }
 
     // Loaded but docs == None → PluginDocsNotFound (invoke.rs docs guard).
@@ -829,6 +1049,8 @@ mod loaded_entry_invariant_tests {
                 abi_fingerprint: None,
                 execution: None,
                 fingerprint_diff: Vec::new(),
+                loaded: true,
+                pinned: false,
             };
             registry.insert_raw(entry);
             let err = invoke_registered_plugin(&registry, "inv/nofp", &node_id, "{}".to_string())

@@ -25,7 +25,8 @@
 use cordis_plugin_sdk::{NodeDoc, NodeType};
 use cordis_runtime::core::error::RuntimeError;
 use cordis_runtime::core::models::{
-    AbiFingerprint, ArtifactKind, PluginDocs, PluginExecution, PluginUnavailableReason,
+    AbiFingerprint, ArtifactKind, PluginDocs, PluginExecution, PluginLoadResult,
+    PluginUnavailableReason,
 };
 use cordis_runtime::host::{RuntimeHost, StartupInvocation};
 use cordis_runtime::plugin::artifact::sha256_file;
@@ -37,13 +38,14 @@ use cordis_runtime::plugin::invoke::{
     invoke_registered_plugin, is_plugin_library_held, unload_plugin_library,
     unload_plugin_library_with_timeout, PluginInvoker,
 };
+use cordis_runtime::plugin::lifecycle::plugin_load_count;
 use cordis_runtime::plugin::registry::PluginRegistry;
 use cordis_runtime::service::supervisor::ServiceSupervisorConfig;
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Barrier, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 fn artifacts_dir() -> PathBuf {
@@ -79,6 +81,29 @@ fn register_loaded_dylib(
 ) -> PluginDocs {
     let (fp, docs) = dylib_fingerprint_and_docs(artifact);
     registry.insert_loaded(
+        plugin_path.to_string(),
+        None,
+        true,
+        BTreeSet::new(),
+        docs.clone(),
+        artifact.to_path_buf(),
+        ArtifactKind::Dylib,
+        fp,
+        None,
+    );
+    docs
+}
+
+/// Hand-register a fixture dylib the way the loader does after this change:
+/// `Loaded` (its manifest node table is known) but **not** `loaded`, so the
+/// first invoke has to activate it.
+fn register_deferred_dylib(
+    registry: &PluginRegistry,
+    plugin_path: &str,
+    artifact: &Path,
+) -> PluginDocs {
+    let (fp, docs) = dylib_fingerprint_and_docs(artifact);
+    registry.insert_deferred(
         plugin_path.to_string(),
         None,
         true,
@@ -345,6 +370,276 @@ fn unload_plugin_library_is_idempotent_noop_for_unknown() {
         .expect("task invoke");
     unload_plugin_library("feishu");
     unload_plugin_library("feishu");
+}
+
+// ---------------------------------------------------------------------------
+// Registration / activation separation
+// ---------------------------------------------------------------------------
+//
+// A manifest-registered dylib starts with `loaded == false`. The first invoke
+// activates it (one `dlopen` under a per-plugin lock, with the manifest as the
+// contract); later invokes reuse the resident image. These tests drive that
+// gate directly with a hand-built registry, because the real fixtures loader
+// path is covered by the boot-registration test below.
+
+// First invoke loads; the second does not. The process-wide load counter is
+// the observable "activation happened once" signal.
+#[test]
+fn deferred_plugin_loads_on_first_invoke_only() {
+    let artifact = time_artifact();
+    let registry = PluginRegistry::default();
+    register_deferred_dylib(&registry, "lazy/first", &artifact);
+    assert!(!registry.is_loaded("lazy/first"));
+
+    let before = plugin_load_count("lazy/first");
+    let first = invoke_registered_plugin(&registry, "lazy/first", "time_now", "{}".to_string())
+        .expect("first invoke must activate and run");
+    assert!(first.payload.contains("time_now"), "{}", first.payload);
+    assert_eq!(plugin_load_count("lazy/first"), before + 1);
+    assert!(registry.is_loaded("lazy/first"));
+    assert!(is_plugin_library_held("lazy/first"));
+
+    let second = invoke_registered_plugin(&registry, "lazy/first", "time_now", "{}".to_string())
+        .expect("second invoke must run without loading again");
+    assert!(second.payload.contains("time_now"), "{}", second.payload);
+    assert_eq!(
+        plugin_load_count("lazy/first"),
+        before + 1,
+        "a loaded plugin must never be activated twice"
+    );
+}
+
+// Four threads race on the very first invoke of the same plugin: exactly one
+// activation may happen.
+#[test]
+fn concurrent_first_invokes_load_the_plugin_once() {
+    let artifact = time_artifact();
+    let registry = PluginRegistry::default();
+    register_deferred_dylib(&registry, "lazy/race", &artifact);
+    let barrier = Arc::new(Barrier::new(4));
+    let handles: Vec<_> = (0..4)
+        .map(|_| {
+            let registry = registry.clone();
+            let barrier = Arc::clone(&barrier);
+            std::thread::spawn(move || {
+                barrier.wait();
+                invoke_registered_plugin(&registry, "lazy/race", "time_now", "{}".to_string())
+                    .map(|response| response.payload)
+            })
+        })
+        .collect();
+    for handle in handles {
+        let payload = handle
+            .join()
+            .expect("thread must not panic")
+            .expect("invoke");
+        assert!(payload.contains("time_now"), "{payload}");
+    }
+    assert_eq!(
+        plugin_load_count("lazy/race"),
+        1,
+        "concurrent first calls must share a single dlopen"
+    );
+    assert!(registry.is_loaded("lazy/race"));
+}
+
+// The manifest declares a node the library does not export: refuse the call,
+// naming both counts, and leave the plugin unactivated/unavailable.
+#[test]
+fn deferred_node_count_mismatch_is_rejected_with_both_numbers() {
+    let artifact = time_artifact();
+    let (fp, mut docs) = dylib_fingerprint_and_docs(&artifact);
+    let mut extra = docs.nodes[0].clone();
+    extra.id = "time_second".to_string();
+    docs.nodes.push(extra);
+    let registry = PluginRegistry::default();
+    registry.insert_deferred(
+        "lazy/count".to_string(),
+        None,
+        true,
+        BTreeSet::new(),
+        docs,
+        artifact,
+        ArtifactKind::Dylib,
+        fp,
+        None,
+    );
+
+    let err = invoke_registered_plugin(&registry, "lazy/count", "time_now", "{}".to_string())
+        .expect_err("a node-count mismatch must be refused");
+    let text = err.to_string();
+    assert!(
+        text.contains("manifest declares 2 node(s), dylib has 1"),
+        "error must name both counts: {text}"
+    );
+    assert!(!registry.is_loaded("lazy/count"));
+    assert!(matches!(
+        registry.get("lazy/count").unwrap().load_result,
+        PluginLoadResult::Unavailable(PluginUnavailableReason::ContractViolation)
+    ));
+}
+
+// A fingerprint that disagrees with the library is refused at activation.
+#[test]
+fn deferred_abi_fingerprint_mismatch_is_rejected() {
+    let artifact = time_artifact();
+    let (mut fp, docs) = dylib_fingerprint_and_docs(&artifact);
+    fp.crate_hash = "crate_wrong_v1".to_string();
+    let registry = PluginRegistry::default();
+    registry.insert_deferred(
+        "lazy/abi".to_string(),
+        None,
+        true,
+        BTreeSet::new(),
+        docs,
+        artifact,
+        ArtifactKind::Dylib,
+        fp,
+        None,
+    );
+
+    let err = invoke_registered_plugin(&registry, "lazy/abi", "time_now", "{}".to_string())
+        .expect_err("an ABI mismatch must be refused");
+    assert!(
+        matches!(&err, RuntimeError::AbiMismatch { plugin_path, .. } if plugin_path == "lazy/abi"),
+        "wrong variant: {err:?}"
+    );
+    assert!(!registry.is_loaded("lazy/abi"));
+}
+
+// Same node count but a different contract (summary changed): the full docs
+// comparison still refuses the call.
+#[test]
+fn deferred_docs_mismatch_same_node_count_is_contract_violation() {
+    let artifact = time_artifact();
+    let (fp, mut docs) = dylib_fingerprint_and_docs(&artifact);
+    docs.nodes[0].summary = "a different summary".to_string();
+    let registry = PluginRegistry::default();
+    registry.insert_deferred(
+        "lazy/docs".to_string(),
+        None,
+        true,
+        BTreeSet::new(),
+        docs,
+        artifact,
+        ArtifactKind::Dylib,
+        fp,
+        None,
+    );
+
+    let err = invoke_registered_plugin(&registry, "lazy/docs", "time_now", "{}".to_string())
+        .expect_err("a docs mismatch must be refused");
+    assert!(
+        matches!(&err, RuntimeError::PluginUnavailable { plugin_path, reason, .. }
+            if plugin_path == "lazy/docs" && *reason == PluginUnavailableReason::ContractViolation),
+        "wrong variant: {err:?}"
+    );
+    assert!(!registry.is_loaded("lazy/docs"));
+}
+
+// A deferred plugin whose artifact vanished between boot and first use is
+// refused at activation and downgraded, exactly like the old eager path.
+#[test]
+fn deferred_missing_artifact_is_rejected_at_activation() {
+    let (fp, docs) = dylib_fingerprint_and_docs(&time_artifact());
+    let registry = PluginRegistry::default();
+    registry.insert_deferred(
+        "lazy/missing".to_string(),
+        None,
+        true,
+        BTreeSet::new(),
+        docs,
+        PathBuf::from("/nonexistent/lazy-plugin.so"),
+        ArtifactKind::Dylib,
+        fp,
+        None,
+    );
+    let err = invoke_registered_plugin(&registry, "lazy/missing", "time_now", "{}".to_string())
+        .expect_err("an unopenable artifact must be refused");
+    assert!(
+        err.to_string().contains("load dylib failed"),
+        "unexpected error: {err:?}"
+    );
+    assert!(!registry.is_loaded("lazy/missing"));
+    assert!(matches!(
+        registry.get("lazy/missing").unwrap().load_result,
+        PluginLoadResult::Unavailable(PluginUnavailableReason::SymbolMissing)
+    ));
+}
+
+// A deferred JSON/process artifact has no image to map: the first invoke marks
+// it loaded without touching a dylib, then dispatches through the process path.
+#[test]
+fn deferred_json_artifact_is_marked_loaded_without_dlopen() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let artifact = dir.path().join("plugin.json");
+    std::fs::write(&artifact, "{}").expect("write artifact stub");
+    let registry = PluginRegistry::default();
+    registry.insert_deferred(
+        "lazy/json".to_string(),
+        None,
+        true,
+        BTreeSet::new(),
+        json_docs("lazy/json", "echo_node"),
+        artifact,
+        ArtifactKind::Json,
+        any_fingerprint(),
+        Some(PluginExecution::Process {
+            command: "/bin/cat".to_string(),
+            args: vec![],
+        }),
+    );
+
+    let resp = invoke_registered_plugin(
+        &registry,
+        "lazy/json",
+        "echo_node",
+        r#"{"v":1}"#.to_string(),
+    )
+    .expect("deferred JSON artifact must dispatch");
+    assert_eq!(resp.payload, r#"{"v":1}"#);
+    assert!(registry.is_loaded("lazy/json"));
+    assert_eq!(plugin_load_count("lazy/json"), 0);
+}
+
+// Boot-time registration is manifest-only: every dylib plugin is registered
+// with its declared nodes while `loaded == false` and no library is mapped.
+#[test]
+fn boot_registers_all_nodes_from_manifest_without_dlopen() {
+    let root = PluginInvoker::default_fixtures_root();
+    let invoker = PluginInvoker::load(&root).expect("fixtures must load");
+    let registry = invoker.plugin_registry();
+
+    let index_path = root.join("artifacts/index.json");
+    let index =
+        cordis_runtime::plugin::artifact::load_artifact_index(&index_path).expect("artifact index");
+    let declared_nodes: usize = index
+        .entries
+        .iter()
+        .map(|entry| entry.docs.nodes.len())
+        .sum();
+    let registered_nodes: usize = registry
+        .iter()
+        .map(|(_, plugin)| {
+            plugin
+                .docs
+                .as_ref()
+                .map(|docs| docs.nodes.len())
+                .unwrap_or_default()
+        })
+        .sum();
+    assert_eq!(
+        registered_nodes, declared_nodes,
+        "every manifest node must be registered before any dlopen"
+    );
+    for (path, plugin) in registry.iter() {
+        assert!(!plugin.loaded, "{path} must be registered but not loaded");
+        assert!(!plugin.pinned, "{path} is not a startup service at boot");
+        assert!(
+            !is_plugin_library_held(&path),
+            "{path} must not be mapped before its first invoke"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------

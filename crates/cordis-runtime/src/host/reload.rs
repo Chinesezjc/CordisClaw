@@ -10,6 +10,28 @@ impl RuntimeHost {
         // invoked, so `get_kernel_status` can report health even before the
         // background loop takes its first sample.
         self.reset_service_records();
+        // Service plugins are pinned: loaded eagerly by the startup invocation
+        // itself, and never selected by the idle reaper.
+        self.apply_startup_pins(&self.current_snapshot());
+    }
+
+    /// Mark every startup-invoked plugin in `snapshot` as pinned.
+    ///
+    /// A full reload builds a brand-new registry from the manifest, so the pin
+    /// flags have to be re-applied to each new snapshot (reload, candidate
+    /// promotion) — otherwise a long-running service would look unpinned and
+    /// the idle reaper could unload the listener that just came back up.
+    pub(crate) fn apply_startup_pins(&self, snapshot: &RuntimeSnapshot) {
+        let service_plugins: Vec<String> = self
+            .startup_invocations
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .iter()
+            .map(|invocation| invocation.plugin_path.clone())
+            .collect();
+        for plugin_path in service_plugins {
+            snapshot.plugin_registry().set_pinned(&plugin_path, true);
+        }
     }
 
     pub(crate) fn restart_services_for(&self, plugin_paths: &[String]) {
@@ -519,6 +541,7 @@ impl RuntimeHost {
                 .unwrap_or_else(|poison| poison.into_inner());
             *guard = next_snapshot.clone();
         }
+        self.apply_startup_pins(next_snapshot.as_ref());
 
         let report = ReloadReport::from_snapshots(
             previous_snapshot.as_ref(),
@@ -677,6 +700,9 @@ impl RuntimeHost {
         // Snapshot built → the reload is going to succeed, so the new config
         // goes live together with it (settings, `enabled`, LLM profiles).
         self.install_config(config);
+        // The rebuilt registry starts with every plugin deferred; re-pin the
+        // startup services before anything is restarted.
+        self.apply_startup_pins(next_snapshot.as_ref());
 
         // Stop services for plugins that are being removed or changed in the
         // new snapshot before swapping it in.
@@ -807,6 +833,7 @@ impl RuntimeHost {
             }
         };
 
+        self.apply_startup_pins(next_snapshot.as_ref());
         let report = ReloadReport::from_snapshots(
             previous_snapshot.as_ref(),
             next_snapshot.as_ref(),

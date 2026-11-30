@@ -3,6 +3,7 @@ pub mod artifact;
 pub mod builder;
 pub mod dynamic;
 pub mod invoke;
+pub mod lifecycle;
 pub mod loader;
 pub mod node_catalog;
 pub mod package;

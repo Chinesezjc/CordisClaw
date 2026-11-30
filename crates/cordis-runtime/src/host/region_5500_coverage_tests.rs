@@ -890,6 +890,8 @@ fn plugin_change_reasons_reports_grants_load_result_and_fingerprint() {
         abi_fingerprint: None,
         execution: None,
         fingerprint_diff: Vec::new(),
+        loaded: true,
+        pinned: false,
     };
 
     let mut grants = base.clone();

@@ -391,9 +391,19 @@ fn create_artifacts_dir(artifacts_dir: &Path) -> Result<(), RuntimeError> {
 /// Refresh `index.json`'s sha256 for a single freshly-staged plugin artifact.
 /// Extracted from `rebuild_plugin_workspace` so the entry-match / hash-update
 /// path is unit-testable against a real temp index without a cargo rebuild.
-fn refresh_artifact_hash_for_plugin(
+/// Refresh the index entry for `plugin_name` after a rebuild: the artifact's
+/// sha256, and (when the caller inspected it) the docs contract.
+///
+/// The docs half matters for the registration/activation split: boot registers
+/// a dylib's node table from `plugins/<path>/docs/agent/interfaces.json` and
+/// never opens the library, so a rebuild that changes docs must update the
+/// manifest *and* the index cache. Otherwise the candidate snapshot would carry
+/// stale docs and its first invoke would (correctly) refuse the library with a
+/// contract violation.
+fn refresh_artifact_entry_for_plugin(
     artifact_index_path: &Path,
     plugin_name: &str,
+    docs: Option<&PluginDocs>,
 ) -> Result<(), RuntimeError> {
     if !artifact_index_path.exists() {
         return Ok(());
@@ -407,6 +417,12 @@ fn refresh_artifact_hash_for_plugin(
             if entry.sha256 != new_hash {
                 entry.sha256 = new_hash;
                 updated = true;
+            }
+            if let Some(docs) = docs {
+                if &entry.docs != docs {
+                    entry.docs = docs.clone();
+                    updated = true;
+                }
             }
             break;
         }
@@ -523,16 +539,26 @@ pub fn rebuild_plugin_workspace(
     stage_then_rename_file(&src, &dst)?;
 
     // Post-rebuild: refresh `index.json` sha256 for the freshly-staged artifact
-    // (and, if present, `LoadedDylibApi::open`-derived docs so the same rebuild
-    // won't be flagged as `HashMismatch` by the loader on next verify pass).
-    // Without this, the E2E `iterate_plugins` path builds a candidate `.so`
-    // whose bytes have moved but whose sha256 in `index.json` still reflects
-    // the *previous* build; the loader's P0-13 sha check then rejects the
-    // fresh artifact as unavailable, forcing a hard rollback of code that
+    // (and its docs, see below) so the same rebuild won't be flagged as
+    // `HashMismatch` / `ContractViolation` by the loader on the next verify
+    // pass. Without this, the E2E `iterate_plugins` path builds a candidate
+    // `.so` whose bytes have moved but whose sha256 in `index.json` still
+    // reflects the *previous* build; the loader's P0-13 sha check then rejects
+    // the fresh artifact as unavailable, forcing a hard rollback of code that
     // actually passed tests. See docs/architecture/status-and-open-items.md
     // section 5.2.21 for the observation from the E2E smoke.
     let artifact_index_path = workspace_root.join("artifacts").join("index.json");
-    refresh_artifact_hash_for_plugin(&artifact_index_path, name)?;
+    // The rebuilt dylib is the source of truth for its own docs: write them to
+    // the manifest (`docs/agent/interfaces.json`) the loader registers from, and
+    // to the index cache, so registration and the library can never disagree
+    // after a rebuild.
+    let (docs, _fingerprint) = inspect_dylib_contract(&dst)?;
+    let manifest_docs_path = workspace_root
+        .join("plugins")
+        .join(name)
+        .join("docs/agent/interfaces.json");
+    write_pretty_json(&manifest_docs_path, &docs)?;
+    refresh_artifact_entry_for_plugin(&artifact_index_path, name, Some(&docs))?;
 
     Ok(vec![(
         name.to_string(),
@@ -2441,35 +2467,68 @@ exports = ["svc_a", "svc_b"]
 
     #[test]
     fn refresh_artifact_hash_for_plugin_noop_when_index_missing() {
-        use super::refresh_artifact_hash_for_plugin;
+        use super::refresh_artifact_entry_for_plugin;
         use tempfile::TempDir;
         let dir = TempDir::new().unwrap();
         // No index.json present -> Ok, nothing created.
-        refresh_artifact_hash_for_plugin(&dir.path().join("index.json"), "foo").unwrap();
+        refresh_artifact_entry_for_plugin(&dir.path().join("index.json"), "foo", None).unwrap();
         assert!(!dir.path().join("index.json").exists());
     }
 
     #[test]
     fn refresh_artifact_hash_for_plugin_updates_stale_hash() {
-        use super::{load_artifact_index, refresh_artifact_hash_for_plugin};
+        use super::{load_artifact_index, refresh_artifact_entry_for_plugin};
         use tempfile::TempDir;
         let dir = TempDir::new().unwrap();
         let index_path = write_single_entry_index(dir.path(), b"artifact-bytes");
-        refresh_artifact_hash_for_plugin(&index_path, "foo").unwrap();
+        refresh_artifact_entry_for_plugin(&index_path, "foo", None).unwrap();
         let index = load_artifact_index(&index_path).unwrap();
         // The stored hash was rewritten to the real sha256 of the artifact.
         assert_ne!(index.entries[0].sha256, "stale-hash");
         assert!(!index.entries[0].sha256.is_empty());
     }
 
+    /// A rebuild that changed the docs also refreshes the index cache, so the
+    /// registration (manifest docs) and the artifact index can never disagree.
+    #[test]
+    fn refresh_artifact_entry_for_plugin_updates_docs() {
+        use super::{load_artifact_index, refresh_artifact_entry_for_plugin};
+        use cordis_runtime::plugin::artifact::resolve_artifact_path;
+        use tempfile::TempDir;
+        let dir = TempDir::new().unwrap();
+        let index_path = write_single_entry_index(dir.path(), b"artifact-bytes");
+        let index = load_artifact_index(&index_path).unwrap();
+        let mut fresh = index.entries[0].docs.clone();
+        fresh.system_hint = Some("REBUILT-DOCS".to_string());
+
+        refresh_artifact_entry_for_plugin(&index_path, "foo", Some(&fresh)).unwrap();
+        let rewritten = load_artifact_index(&index_path).unwrap();
+        assert_eq!(
+            rewritten.entries[0].docs.system_hint.as_deref(),
+            Some("REBUILT-DOCS")
+        );
+
+        // Passing the same docs again is a no-op for the docs half (the sha is
+        // also unchanged), so the index keeps its generated_at marker.
+        let unchanged = load_artifact_index(&index_path).unwrap();
+        refresh_artifact_entry_for_plugin(&index_path, "foo", Some(&fresh)).unwrap();
+        assert_eq!(
+            load_artifact_index(&index_path).unwrap().generated_at,
+            unchanged.generated_at
+        );
+
+        // The artifact itself is untouched by the cache refresh.
+        assert!(resolve_artifact_path(&index_path, &rewritten.entries[0].artifact_path).exists());
+    }
+
     #[test]
     fn refresh_artifact_hash_for_plugin_ignores_unknown_plugin() {
-        use super::{load_artifact_index, refresh_artifact_hash_for_plugin};
+        use super::{load_artifact_index, refresh_artifact_entry_for_plugin};
         use tempfile::TempDir;
         let dir = TempDir::new().unwrap();
         let index_path = write_single_entry_index(dir.path(), b"artifact-bytes");
         // A plugin name absent from the index leaves every entry untouched.
-        refresh_artifact_hash_for_plugin(&index_path, "not-present").unwrap();
+        refresh_artifact_entry_for_plugin(&index_path, "not-present", None).unwrap();
         let index = load_artifact_index(&index_path).unwrap();
         assert_eq!(index.entries[0].sha256, "stale-hash");
     }

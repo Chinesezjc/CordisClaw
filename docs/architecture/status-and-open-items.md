@@ -14,6 +14,7 @@
 |---|---|---|
 | Stage A-E 架构冻结 | 已完成 | 插件契约、ABI 契约、Loader、Artifact、Context/Security 都已有实现与文档归纳 |
 | Resolver / Loader 主链路 | 已完成 | 发现、解析、拓扑加载、预算、哈希、指纹、required/optional 传播都已落地 |
+| 注册与激活分离 | 已完成 | boot 只读清单（`index.json` + `interfaces.json`）不 dlopen；首次调用才加载并校验 ABI/节点数；空闲卸载 + 服务插件常驻（见 3.2a） |
 | 文档契约、Graph/Doc helper、tooling | 已完成 | docs 回写、artifact index 刷新、注册图导出都可运行 |
 | Execution engine | 部分完成 | 语义与库实现已完成，`execute` / `serve execute` 入口可用；仍缺更真实的数据面验证 |
 | 自迭代（Agent Loop） | 已完成基础 | 固定 9 阶段 Petri Net 已替换为 open-ended agent loop；agent 可读代码、写文件、跑编译测试并验证 |
@@ -209,6 +210,40 @@ inherent 方法转发到会话树 / `request_iteration` 经已安装的 runner �
 - [plugin/package.rs](../../crates/cordis-runtime/src/plugin/package.rs) 负责从顶层 workspace members 起步，递归解析 `package.metadata.cordis.children`，并做路径、crate name、docs、循环、越界等 fail-fast 校验。
 - [plugin/loader.rs](../../crates/cordis-runtime/src/plugin/loader.rs) 负责预算校验、artifact index 读取、ABI 指纹比对、哈希校验、实例化、注册、required/optional 故障传播。
 - 当前 loader 只消费预构建工件索引，不做运行时编译，也不做跨类型 fallback。
+
+### 3.2a 注册与激活分离（2026-11-30）
+
+**问题**：启动时对所有插件 `.so` 做 dlopen 并 invoke startup，节点注册表来自加载后的
+dylib。24 个插件尚可，300 个插件会带来 15–30 秒启动和 1–2 GB 常驻。
+
+**现状**：
+
+- **注册表从清单建**：`Loader` 只读 `fixtures/artifacts/index.json` 与
+  `fixtures/plugins/<plugin>/docs/agent/interfaces.json` 建出节点注册表，
+  `RegisteredPlugin` 增加 `loaded: bool` / `pinned: bool`，dylib 插件以
+  `loaded = false` 注册，boot 阶段零 `dlopen`。
+- **首次调用加载**：`plugin::invoke::ensure_plugin_loaded()` 是所有调用入口
+  （`invoke_plugin` / `execute_target` / `invoke_registered_plugin_with_settings` /
+  `PluginInvoker::invoke` / supervisor 重启）的唯一激活闸门。慢路径按 plugin_path
+  取 `Arc<Mutex<()>>` 加载锁（并发首次调用只加载一次），校验 ABI 指纹、docs
+  节点数（"manifest declares N node(s), dylib has M"）、完整 docs 契约，成功后
+  保留句柄并置 `loaded = true`；失败标记 runtime unavailable 并拒绝调用。
+- **空闲卸载**：`plugin::lifecycle::reap_idle_plugins()` 由 supervisor 循环驱动，
+  读取 `CORDIS_PLUGIN_IDLE_UNLOAD_SECS`（默认 900，`0` 关闭），对
+  `loaded && now - last_used > idle` 且未 pin、非 startup 服务节点、无任务租约、
+  `_cordis_live_service_threads == 0` 的插件调用既有 `unload_plugin_library`。
+- **服务节点常驻**：`set_startup_invocations()` 把服务插件标 `pinned = true`
+  （每次 reload/候选提升后重新应用），启动即加载且永不被空闲卸载。
+- **状态可见**：`get_kernel_status` 与控制通道 `status` 新增
+  `plugins: [{plugin_path, loaded, pinned, last_used_elapsed_ms}]`。
+- **语义变化**：dylib docs 不再在 boot 从产物回读 auto-heal；清单是唯一注册来源，
+  清单与库不一致在首次调用时被拒绝。JSON artifact 的 docs-drift auto-heal 不变。
+
+**验证**：干净文件 `fixtures/artifacts/index.json` 的真实插件树 boot 后全部
+`loaded == false` 且节点数与清单一致；坏字节 dylib 也能 boot（证明未 dlopen）；
+并发 4 线程首次调用同一插件只加载一次；节点数/ABI/docs 不一致分别被拒；
+1 秒空闲阈值下已激活插件被卸载、pinned 服务与持租约插件不被卸载；
+`CORDIS_PLUGIN_IDLE_UNLOAD_SECS=0` 不卸载。
 
 ### 3.3 文档驱动注册、图导出、插件调用与工具链已完成
 
