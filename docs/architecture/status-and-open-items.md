@@ -18,7 +18,8 @@
 | Execution engine | 部分完成 | 语义与库实现已完成，`execute` / `serve execute` 入口可用；仍缺更真实的数据面验证 |
 | 自迭代（Agent Loop） | 已完成基础 | 固定 9 阶段 Petri Net 已替换为 open-ended agent loop；agent 可读代码、写文件、跑编译测试并验证 |
 | 会话组织树 / 渐进式披露 | 已完成 | 代码只给结构边（`spawned_by` + room kind）；`my_team` 只回调用方邻居、不含角色标签，`send_to_session` 只接受最近一次 `my_team` 披露过的目标（见 3.0b） |
-| 交互式 Agent 对话 | 已完成 | 流式输出、18 个工具（含 run_plugin_test、append_file）、readline 编辑、Ctrl+C draft 安全、`/捷径`、工具调用结果日志 |
+| 交互式 Agent 对话 | 已完成 | 流式输出、25 个工具（含 `start_task`/`get_task`、run_plugin_test、append_file）、readline 编辑、Ctrl+C draft 安全、`/捷径`、工具调用结果日志 |
+| 后台任务派发 | 已完成 | `start_task` / `get_task`：固定 4 worker + 32 队列、注册表可查询/可取消、结果保留 5 分钟或最近 64 条、任务全程持有插件库租约（见 3.46） |
 | Agent 错误恢复 | 已完成 | JSON 解析失败反馈到 agent 自修复、LLM 请求失败 notify 到群、所有 HTTP 错误重试、unknown-tool guard（strike=1 立即停止）、tool_calls 链**整形**（`agent_toolchain::sanitize_tool_chains`，5.2.40 取代只打日志的旧修复臂） |
 | 优雅退出 + data/ 持久化 | 已完成 | SIGTERM→SIGINT 转发优雅退出、`data/memory/shutdown.json` 退出快照、`data/` 沙箱扩展（agent 可访问 workspace 根级目录） |
 | QQ 插件消息解析 | 已完成 | JSON 卡片透传、合并转发 ID 提取、回复 msg_id 提示 |
@@ -1370,6 +1371,93 @@ last_error}]`。`RuntimeHost::service_health()` 在**读取时重新探针**，�
 对 8002 重复同一实验，`qq::qq_ws_serve` 同样被救回，8099 未受影响，PID 不变。
 控制 socket `{"action":"get_service_health"}` 返回 `qq::qq_serve healthy=true restarts=1
 last_error="port 8099 is not listening"`，三个服务全部 healthy。
+
+### 3.46 长节点调用派到后台任务池：`start_task` / `get_task`（2026-11-30）
+
+**问题**：`invoke_plugin` 是同步的。生图、抓网页、跑一次插件迭代这类长节点会占住整个回合，
+模型在等结果期间既不能继续思考，也无法被用户插话。
+
+**实现**：`crates/cordis-runtime/src/service/tasks.rs`（池 + 注册表），
+`crates/cordis-runtime/src/agent_tools.rs`（两个工具常量与 host 侧校验），
+`crates/cordis-agent/src/imp.rs`（工具 dispatch），`crates/cordis-runtime/src/host/agent.rs`
+（`SnapshotTaskRunner`、`start_background_task` / `get_background_task` / `shutdown_tasks`）。
+
+工具契约：
+
+```
+start_task(node_fqn | plugin_path + node_id, payload_json)
+  -> {"task_id": "task-N", "state": "running", "result": null, "error": null,
+      "started_at_ms": <ms>, "finished_at_ms": null}
+get_task(task_id)
+  -> {"task_id", "state": "running|done|failed|cancelled",
+      "result": <json|null>, "error": <string|null>, "started_at_ms", "finished_at_ms"}
+```
+
+四条硬约束：
+
+1. **有上限**：固定 `DEFAULT_TASK_WORKERS = 4` 个 worker + `DEFAULT_TASK_QUEUE_CAPACITY = 32`
+   个排队位。队列满时 `start_task` 返回
+   `background task queue is full (capacity 32); wait for a running task to finish before starting another`，
+   不无限堆积；池关闭后返回 `background task pool is shutting down; cannot start new tasks`。
+2. **可 join / 可取消**：每个任务在 `TaskPool` 的 `BTreeMap` 注册表里有一条
+   `TaskStatus`。`TaskPool::shutdown`（`RuntimeHost::shutdown_tasks`，`Drop` 里也会调）
+   先置 `closing` 并清空队列（排队任务直接 `cancelled`），再最多等
+   `DEFAULT_TASK_SHUTDOWN_TIMEOUT_MS = 5_000` 让运行中的任务结束；超时则把它标成
+   `cancelled` 并 detach 该 worker。worker 持有 `Arc<TaskPoolInner>`，迟到的
+   `finish` 看到状态已不是 `running` 就什么都不做——取消不会变成 panic 或 use-after-free。
+   惰性排队任务在提交时就算 `running`（对调用方而言任务已存在），`get_task` 的
+   `started_at_ms` 是提交时刻。
+3. **库不被卸载**：`plugin::invoke::TaskLibraryLease` 按插件路径引用计数，任务**从提交到
+   结束**（排队中也算）持有租约；键先过 `normalize_plugin_path`，所以 `/demo` 与 `demo`
+   是同一个租约键，reload 的 `unload_plugin_library("demo")` 能看到它。`unload_plugin_library_with_timeout` 在卸载前用
+   `wait_for_task_leases` 轮询租约，超时就打印
+   `plugin <path> still has N background task(s); retained until they finish` 并保留 mapping。
+   另外任务在提交时 pin 住当时的 `Arc<RuntimeSnapshot>`，所以 reload 后仍跑旧快照的插件集，
+   快照的 staged 产物目录也不会被回收。`invoke` 本身每次调用都 `dlopen` 并在调用期间持有句柄，
+   租约覆盖的是"全局 held handle 被 reload 提前 drop"这一半。
+4. **状态可查**：`done` 存 `result`，`failed` 存 `error` 文本（含插件错误原文），
+   `cancelled` 两者皆空。插件以 `{"ok":false,"error":…}` 报告操作失败（与
+   `service::supervisor::restart_outcome` 同一约定）时
+   `task_outcome_from_payload` 把它判成 `failed`，`error` 为
+   `plugin reported failure: <插件原文>`，而不是一个"成功但 result.ok=false"的任务。完成记录默认保留 5 分钟（`TASK_RESULT_RETENTION_MS = 300_000`），
+   并按 `DEFAULT_MAX_FINISHED_TASKS = 64` 上限淘汰最旧的；清理在 `submit` / `get` / `finish`
+   时顺带执行。
+
+**执行体复用现有 invoke 路径**：`SnapshotTaskRunner` 在 worker 线程上对提交时捕获的
+`RuntimeSnapshot` 调 `snapshot.invoke(...)`，与 `invoke_plugin` 走同一个
+`invoke_registered_plugin_with_settings`（payload 校验、settings 合并、ABI/docs 校验、
+`catch_unwind` 都一致）。dispatch 处同样调用 `inject_turn_meta`：后台插件看到的 `__meta`
+是 kernel 注入的调用方身份，不是模型自己塞的字段——否则没有 `__meta` 的调用会被 qq/gacha
+这类插件当成 CLI 操作员，等于给后台任务一个提权口子。发起任务的 `session_id` 随 job 传入
+runner，worker 上重新执行 `guard_iteration_channel_speak`，所以渠道拦截不只在工具入口生效。
+
+**第一版限制（已在工具描述里写明）**：
+
+- `start_task` **拒绝渠道节点**（节点名符合 `<plugin>_send` / `<plugin>_send_image` 且
+  `agent_accessible`）：
+  `start_task refuses channel node <p>::<n>: a background task must not speak into a room. Call invoke_plugin in this turn instead.`
+  后台任务没有会话上下文，放行就是绕过迭代会话的渠道拦截。
+- `start_task` **拒绝 `NodeType::Task` 服务节点**：
+  `start_task refuses service node <p>::<n>: it owns a long-running service lifecycle. Call invoke_plugin in this turn instead.`
+  服务归 supervisor 管，不能当一次性任务跑。
+- 节点仍须 `agent_accessible`；`node_fqn` 必须写成 `<plugin>::<node>`，或拆成
+  `plugin_path` + `node_id`；`plugin_path` 为空时按"唯一声明该节点的插件"反查（与
+  `invoke_plugin` 相同）。
+
+**测试**：
+- `service::tasks::tests`（18 个单测）：默认上限常量、状态名序列化、成功/失败/panic、
+  队列满逐字节错误、关闭后拒绝提交且 shutdown 幂等、排队与运行中任务的取消（含"迟到的
+  finish 不覆盖 cancelled"）、5 秒窗口内等到任务结束再 join、时间窗口保留、数量上限
+  淘汰最旧、未知 id、排队任务可见、0 worker 兜底、租约计数（提交即持有、结束释放）。
+- `plugin::invoke::task_library_lease_tests`：租约按插件路径引用计数；租约未释放时
+  `unload_plugin_library_with_timeout` 保留 held handle，释放后才移除。
+- `agent_tools::cov_agent_tests`：`start_task` 立即返回 running、`get_task` 最终 done 且
+  result 正确；空 `plugin_path` 反查；渠道/服务节点逐字节拒绝；不可访问节点与未知节点错误；
+  未知 task id 逐字节错误；插件返回 `{"ok":false,"error":…}` 时 state=failed 且 error 可读；
+  慢节点（`/bin/sh -c "sleep 0.4; cat"`）上 `start_task` < 250ms 而 `get_task` 总耗时
+  ≥ 300ms（回合未被阻塞）。
+- `cordis-agent`：两种 target 形状的 dispatch、三种畸形参数逐字节错误、`get_task` 透传、
+  两个工具在 `tool_specs()` 中可见。
 
 ## 4. 部分完成
 

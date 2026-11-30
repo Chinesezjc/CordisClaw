@@ -22,6 +22,7 @@ use serial_test::serial;
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
 // ───────────────────────────── workspace scaffold ─────────────────────────────
@@ -90,12 +91,32 @@ fn demo_docs() -> PluginDocs {
         &[],
         &[],
     );
+    // Channel voice and service node: both agent-accessible, both refused by
+    // `start_task` for a different reason.
+    let mut send = cordis_plugin_sdk::node_doc(
+        "demo_send",
+        "channel voice",
+        json!({"type": "object", "properties": {}}),
+        json!({"type": "object", "properties": {}}),
+        &[],
+        &[],
+    );
+    send.agent_accessible = true;
+    let mut serve = cordis_plugin_sdk::task_node_doc(
+        "demo_serve",
+        "long-running service",
+        json!({"type": "object", "properties": {}}),
+        json!({"type": "object", "properties": {}}),
+        &[],
+        &[],
+    );
+    serve.agent_accessible = true;
     cordis_plugin_sdk::plugin_docs(
         "demo",
         "demo",
         "0.1.0",
         None,
-        vec![echo, hidden],
+        vec![echo, hidden, send, serve],
         Some("demo hint"),
     )
 }
@@ -211,6 +232,137 @@ fn start_session(host: &RuntimeHost) -> String {
     host.agent_start_with(AgentSessionKind::RuntimeShell, AgentStartOptions::default())
         .expect("start a session")
         .session_id
+}
+
+/// A host whose only plugin runs a real child process that sleeps before it
+/// answers. A task on it is genuinely unfinished for ~400 ms, which is what
+/// lets the tests observe `running` and measure that the turn was not blocked.
+fn slow_process_host() -> (TempDir, RuntimeHost) {
+    let (temp, fixtures) = workspace();
+    let artifacts = fixtures.join("artifacts");
+    let mut work = cordis_plugin_sdk::node_doc(
+        "work",
+        "sleep, then echo the payload",
+        json!({"type": "object", "properties": {}}),
+        json!({"type": "object", "properties": {}}),
+        &[],
+        &[],
+    );
+    work.agent_accessible = true;
+    let docs = cordis_plugin_sdk::plugin_docs("slow", "slow", "0.1.0", None, vec![work], None);
+    let abi = demo_abi();
+    let artifact = PluginArtifact {
+        plugin_path: "slow".to_string(),
+        abi_fingerprint: abi.clone(),
+        docs: docs.clone(),
+        exports: Vec::new(),
+        execution: Some(PluginExecution::Process {
+            command: "/bin/sh".to_string(),
+            args: vec!["-c".to_string(), "sleep 0.4; cat".to_string()],
+        }),
+    };
+    let artifact_path = artifacts.join("slow.json");
+    fs::write(
+        &artifact_path,
+        serde_json::to_string_pretty(&artifact).expect("slow artifact json"),
+    )
+    .expect("write slow artifact");
+    let sha = crate::plugin::artifact::sha256_file(&artifact_path).expect("sha256");
+    write_index(
+        &fixtures,
+        json!([{
+            "plugin_path": "slow",
+            "version": "0.1.0",
+            "abi_fingerprint": abi,
+            "artifact_path": "slow.json",
+            "sha256": sha,
+            "built_at": "0",
+            "parent": null,
+            "required": true,
+            "grants_from_parent": [],
+            "docs": docs,
+            "exports": [],
+            "execution": {"kind": "process", "command": "/bin/sh", "args": ["-c", "sleep 0.4; cat"]},
+            "artifact_kind": "json",
+            "build_fingerprint": "bf",
+        }]),
+    );
+    let host = RuntimeHost::boot(&fixtures).expect("boot on the slow index");
+    (temp, host)
+}
+
+/// A host whose only plugin answers `{"ok":false,"error":…}`, the tree's
+/// convention for "the node ran and the operation failed".
+fn failing_process_host() -> (TempDir, RuntimeHost) {
+    let (temp, fixtures) = workspace();
+    let artifacts = fixtures.join("artifacts");
+    let mut work = cordis_plugin_sdk::node_doc(
+        "work",
+        "always reports ok=false",
+        json!({"type": "object", "properties": {}}),
+        json!({"type": "object", "properties": {}}),
+        &[],
+        &[],
+    );
+    work.agent_accessible = true;
+    let docs = cordis_plugin_sdk::plugin_docs("fail", "fail", "0.1.0", None, vec![work], None);
+    let abi = demo_abi();
+    let execution = PluginExecution::Process {
+        command: "/bin/echo".to_string(),
+        args: vec![r#"{"ok":false,"error":"boom from node"}"#.to_string()],
+    };
+    let artifact = PluginArtifact {
+        plugin_path: "fail".to_string(),
+        abi_fingerprint: abi.clone(),
+        docs: docs.clone(),
+        exports: Vec::new(),
+        execution: Some(execution.clone()),
+    };
+    let artifact_path = artifacts.join("fail.json");
+    fs::write(
+        &artifact_path,
+        serde_json::to_string_pretty(&artifact).expect("fail artifact json"),
+    )
+    .expect("write fail artifact");
+    let sha = crate::plugin::artifact::sha256_file(&artifact_path).expect("sha256");
+    write_index(
+        &fixtures,
+        json!([{
+            "plugin_path": "fail",
+            "version": "0.1.0",
+            "abi_fingerprint": abi,
+            "artifact_path": "fail.json",
+            "sha256": sha,
+            "built_at": "0",
+            "parent": null,
+            "required": true,
+            "grants_from_parent": [],
+            "docs": docs,
+            "exports": [],
+            "execution": execution,
+            "artifact_kind": "json",
+            "build_fingerprint": "bf",
+        }]),
+    );
+    let host = RuntimeHost::boot(&fixtures).expect("boot on the failing index");
+    (temp, host)
+}
+
+/// Poll `get_task` until the state leaves `running`. The final `assert_ne!`
+/// keeps the failure path on an executed line (a post-loop `panic!` would never
+/// run in a passing suite and would be a permanent coverage gap).
+fn wait_for_task(host: &RuntimeHost, task_id: &str) -> Value {
+    for _ in 0..400 {
+        let value = AgentToolHost::agent_get_task(host, task_id).expect("get_task");
+        if value["state"] != json!("running") {
+            return value;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let stuck = AgentToolHost::agent_get_task(host, task_id).expect("get_task");
+    let still_running = stuck["state"] == json!("running");
+    assert!(!still_running, "task {task_id} never finished: {stuck}");
+    stuck
 }
 
 // ───────────────────────── pure helpers (no host) ────────────────────────────
@@ -422,7 +574,7 @@ fn list_plugins_separates_loaded_from_unavailable_entries() {
         .iter()
         .map(|id| id.as_str().expect("node id string"))
         .collect();
-    assert_eq!(node_ids, vec!["echo", "hidden"]);
+    assert_eq!(node_ids, vec!["echo", "hidden", "demo_send", "demo_serve"]);
 
     let plain = plugins
         .iter()
@@ -451,13 +603,19 @@ fn list_nodes_reports_every_registered_node() {
         .collect();
     assert_eq!(
         fqns,
-        vec!["cordis::agent_router", "demo::echo", "demo::hidden"]
+        vec![
+            "cordis::agent_router",
+            "demo::demo_send",
+            "demo::demo_serve",
+            "demo::echo",
+            "demo::hidden",
+        ]
     );
     let demo_nodes: Vec<&Value> = nodes
         .iter()
         .filter(|node| node["plugin_path"] == "demo")
         .collect();
-    assert_eq!(demo_nodes.len(), 2);
+    assert_eq!(demo_nodes.len(), 4);
 }
 
 #[test]
@@ -2086,4 +2244,146 @@ fn a_successful_tool_call_is_wrapped_and_an_empty_argument_string_means_an_empty
     assert!(!event.ok);
     assert_eq!(event.error.as_deref(), Some("invalid argument: boom"));
     assert_eq!(event.arguments, json!({"path": "a"}));
+}
+
+// ─────────────────── background tasks (start_task/get_task) ──────────────────
+
+#[test]
+#[serial]
+fn start_task_returns_running_and_get_task_returns_the_result() {
+    let (_temp, host) = json_plugin_host();
+    let session = start_session(&host);
+    let started =
+        AgentToolHost::agent_start_task(&host, &session, "demo", "echo", json!({"hello": "world"}))
+            .expect("start_task");
+    assert_eq!(started["state"], "running");
+    assert!(started["result"].is_null());
+    assert!(started["error"].is_null());
+    assert!(started["started_at_ms"].is_number());
+    assert!(started["finished_at_ms"].is_null());
+    let task_id = started["task_id"].as_str().expect("task id").to_string();
+
+    let done = wait_for_task(&host, &task_id);
+    assert_eq!(done["state"], "done");
+    assert_eq!(done["result"], json!({"hello": "world"}));
+    assert!(done["error"].is_null());
+    assert!(done["finished_at_ms"].is_number());
+    assert_eq!(done["task_id"], json!(task_id));
+}
+
+#[test]
+#[serial]
+fn start_task_resolves_the_plugin_from_the_node_when_the_path_is_empty() {
+    let (_temp, host) = json_plugin_host();
+    let session = start_session(&host);
+    let started = AgentToolHost::agent_start_task(&host, &session, "", "echo", json!({"n": 1}))
+        .expect("start_task");
+    let done = wait_for_task(&host, started["task_id"].as_str().expect("task id"));
+    assert_eq!(done["state"], "done");
+    assert_eq!(done["result"], json!({"n": 1}));
+}
+
+#[test]
+#[serial]
+fn start_task_refuses_channel_and_service_nodes_byte_exactly() {
+    let (_temp, host) = json_plugin_host();
+    let session = start_session(&host);
+    let channel = AgentToolHost::agent_start_task(&host, &session, "demo", "demo_send", json!({}))
+        .expect_err("channel node");
+    assert_eq!(
+        channel.to_string(),
+        "invalid argument: start_task refuses channel node demo::demo_send: a background task \
+         must not speak into a room. Call invoke_plugin in this turn instead."
+    );
+    let service = AgentToolHost::agent_start_task(&host, &session, "demo", "demo_serve", json!({}))
+        .expect_err("service node");
+    assert_eq!(
+        service.to_string(),
+        "invalid argument: start_task refuses service node demo::demo_serve: it owns a \
+         long-running service lifecycle. Call invoke_plugin in this turn instead."
+    );
+}
+
+#[test]
+#[serial]
+fn start_task_refuses_an_inaccessible_node_and_an_unresolvable_one() {
+    let (_temp, host) = json_plugin_host();
+    let session = start_session(&host);
+    let hidden = AgentToolHost::agent_start_task(&host, &session, "demo", "hidden", json!({}))
+        .expect_err("hidden node");
+    assert_eq!(
+        hidden.to_string(),
+        "invalid argument: Agent is not allowed to call demo::hidden"
+    );
+    let unknown = AgentToolHost::agent_start_task(&host, &session, "", "no_such_node", json!({}))
+        .expect_err("unknown node");
+    assert_eq!(
+        unknown.to_string(),
+        "invalid argument: invoke_plugin needs a plugin_path: no loaded plugin declares node \
+         no_such_node"
+    );
+}
+
+#[test]
+#[serial]
+fn get_task_reports_an_unknown_id() {
+    let (_temp, host) = json_plugin_host();
+    let err = AgentToolHost::agent_get_task(&host, "task-nope").expect_err("unknown task");
+    assert_eq!(
+        err.to_string(),
+        "invalid argument: unknown background task id: task-nope"
+    );
+}
+
+/// The acceptance example: the dispatching call returns while the node is
+/// still sleeping, and the total wall time is paid by `get_task` polling,
+/// not by the turn that called `start_task`.
+#[test]
+#[serial]
+fn start_task_does_not_block_the_turn_on_a_slow_node() {
+    let (_temp, host) = slow_process_host();
+    let session = start_session(&host);
+    let before = Instant::now();
+    let started =
+        AgentToolHost::agent_start_task(&host, &session, "slow", "work", json!({"slow": true}))
+            .expect("start_task");
+    let dispatch_ms = before.elapsed().as_millis();
+    assert_eq!(started["state"], "running");
+    let task_id = started["task_id"].as_str().expect("task id").to_string();
+
+    // Still sleeping: the task is queryable as running with no result yet.
+    let running = AgentToolHost::agent_get_task(&host, &task_id).expect("get_task while running");
+    assert_eq!(running["state"], "running");
+    assert!(running["finished_at_ms"].is_null());
+
+    let done = wait_for_task(&host, &task_id);
+    let total_ms = before.elapsed().as_millis();
+    assert_eq!(done["state"], "done");
+    assert_eq!(done["result"], json!({"slow": true}));
+    assert!(
+        dispatch_ms < 250,
+        "start_task must not wait for the node: {dispatch_ms} ms"
+    );
+    assert!(
+        total_ms >= 300,
+        "the node really slept, so the total must cover it: {total_ms} ms"
+    );
+    println!("start_task returned in {dispatch_ms} ms; get_task reached done after {total_ms} ms");
+}
+
+#[test]
+#[serial]
+fn a_node_that_reports_ok_false_finishes_failed_with_its_error() {
+    let (_temp, host) = failing_process_host();
+    let session = start_session(&host);
+    let started = AgentToolHost::agent_start_task(&host, &session, "fail", "work", json!({}))
+        .expect("start_task");
+    let done = wait_for_task(&host, started["task_id"].as_str().expect("task id"));
+    assert_eq!(done["state"], "failed");
+    assert!(done["result"].is_null());
+    assert_eq!(
+        done["error"],
+        "invalid argument: plugin reported failure: boom from node"
+    );
+    assert!(done["finished_at_ms"].is_number());
 }

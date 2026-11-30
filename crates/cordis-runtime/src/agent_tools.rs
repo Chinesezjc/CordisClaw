@@ -13,6 +13,7 @@ use std::collections::BTreeSet;
 use crate::agent_api::{AgentBackend, AgentToolEvent, AgentToolHost};
 use crate::core::error::RuntimeError;
 use crate::host::RuntimeHost;
+use cordis_plugin_sdk::NodeType;
 
 /// How many unknown-tool calls a turn tolerates before it stops retrying.
 pub const UNKNOWN_TOOL_STRIKE_LIMIT: usize = 1;
@@ -96,6 +97,35 @@ pub fn channel_speak_refusal(session_id: &str, plugin_path: &str, node_id: &str)
         message: format!(
             "plugin iteration session {session_id} cannot call the channel tool {plugin_path}::{node_id}: \
              it is not in that conversation. Send to the session that started the iteration instead."
+        ),
+    }
+}
+
+/// The refusal a background dispatch gets for a channel node.
+///
+/// A task outlives the turn that started it and has no conversation attached,
+/// so letting it call `qq_send`/`feishu_send` would be a way around the
+/// iteration-session channel gate. Named and unit-tested so the wording can be
+/// asserted byte for byte.
+pub fn task_channel_refusal(plugin_path: &str, node_id: &str) -> RuntimeError {
+    RuntimeError::InvalidArgument {
+        message: format!(
+            "start_task refuses channel node {plugin_path}::{node_id}: a background task must \
+             not speak into a room. Call invoke_plugin in this turn instead."
+        ),
+    }
+}
+
+/// The refusal a background dispatch gets for a `NodeType::Task` service node.
+///
+/// A service owns a process-lifetime start/stop lifecycle that the supervisor
+/// (not the task pool) is responsible for; running one as a one-shot task would
+/// create a service nobody tracks. Named for byte-exact assertions.
+pub fn task_service_refusal(plugin_path: &str, node_id: &str) -> RuntimeError {
+    RuntimeError::InvalidArgument {
+        message: format!(
+            "start_task refuses service node {plugin_path}::{node_id}: it owns a long-running \
+             service lifecycle. Call invoke_plugin in this turn instead."
         ),
     }
 }
@@ -210,6 +240,10 @@ pub fn filter_kernel_introspection_messages(messages: &[Value]) -> Vec<Value> {
 }
 pub const AGENT_TOOL_BUILD_PLUGINS: &str = "build_plugins";
 pub const AGENT_TOOL_INVOKE_PLUGIN: &str = "invoke_plugin";
+/// Dispatch one plugin invocation to the background task pool.
+pub const AGENT_TOOL_START_TASK: &str = "start_task";
+/// Read a background task's state, result and error.
+pub const AGENT_TOOL_GET_TASK: &str = "get_task";
 pub const AGENT_TOOL_EXECUTE_TARGET: &str = "execute_target";
 pub const AGENT_TOOL_READ_FILE: &str = "read_file";
 pub const AGENT_TOOL_LIST_DIRECTORY: &str = "list_directory";
@@ -558,6 +592,58 @@ impl AgentToolHost for RuntimeHost {
             "node_id": node_id,
             "payload": parse_json_or_string(&response.payload),
         }))
+    }
+
+    fn agent_start_task(
+        &self,
+        session_id: &str,
+        plugin_path: &str,
+        node_id: &str,
+        payload_json: Value,
+    ) -> Result<Value, RuntimeError> {
+        // Same resolution rule as `invoke_plugin`: a recovered call may name
+        // only the node, and exactly one loaded plugin declares it.
+        let resolved = if plugin_path.is_empty() {
+            RuntimeHost::plugin_for_node(self, node_id)?
+        } else {
+            plugin_path.to_string()
+        };
+        let plugin_path = resolved.as_str();
+        let node = self
+            .current_snapshot()
+            .plugin_registry()
+            .get(plugin_path)
+            .and_then(|plugin| plugin.docs)
+            .and_then(|docs| docs.nodes.into_iter().find(|node| node.id == node_id));
+        // Channel and service nodes are refused before the accessibility gate
+        // so the reason names the real limit rather than "not allowed".
+        if node
+            .as_ref()
+            .is_some_and(|node| is_channel_speak_node(plugin_path, node))
+        {
+            return Err(task_channel_refusal(plugin_path, node_id));
+        }
+        if node
+            .as_ref()
+            .is_some_and(|node| node.node_type == NodeType::Task)
+        {
+            return Err(task_service_refusal(plugin_path, node_id));
+        }
+        self.check_agent_accessible(plugin_path, node_id)?;
+        // Reuse the invoke path's payload contract: the worker receives the
+        // same JSON text an inline `invoke_plugin` would have sent.
+        let payload_text = serde_json::to_string(&payload_json).map_err(invoke_payload_error)?;
+        let status = self.start_background_task(session_id, plugin_path, node_id, payload_text)?;
+        to_json_value("background task", status)
+    }
+
+    fn agent_get_task(&self, task_id: &str) -> Result<Value, RuntimeError> {
+        let status = RuntimeHost::get_background_task(self, task_id).ok_or_else(|| {
+            RuntimeError::InvalidArgument {
+                message: format!("unknown background task id: {task_id}"),
+            }
+        })?;
+        to_json_value("background task", status)
     }
 
     fn agent_execute_target(

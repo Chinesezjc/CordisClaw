@@ -83,6 +83,21 @@ pub trait AgentToolHost {
         node_id: &str,
         payload_json: Value,
     ) -> Result<Value, RuntimeError>;
+    /// Start a plugin invocation on the background task pool.
+    ///
+    /// Returns the task record (`task_id`, `state: "running"`, …) immediately;
+    /// the node runs on a worker and is polled with [`Self::agent_get_task`].
+    /// `session_id` is the caller's, and is carried into the worker so the
+    /// same channel/iteration gate applies where the plugin code actually runs.
+    fn agent_start_task(
+        &self,
+        session_id: &str,
+        plugin_path: &str,
+        node_id: &str,
+        payload_json: Value,
+    ) -> Result<Value, RuntimeError>;
+    /// Read one background task's state, result and error by id.
+    fn agent_get_task(&self, task_id: &str) -> Result<Value, RuntimeError>;
     /// 把本轮的渠道元数据注入插件 payload（`__meta`）。
     ///
     /// 默认原样返回：只有真实 host 才有"这一轮是谁在说话"的概念，测试用的
@@ -358,6 +373,18 @@ mod default_seam_tests {
         ) -> Result<Value, RuntimeError> {
             unsupported()
         }
+        fn agent_start_task(
+            &self,
+            _session_id: &str,
+            _plugin_path: &str,
+            _node_id: &str,
+            _payload_json: Value,
+        ) -> Result<Value, RuntimeError> {
+            unsupported()
+        }
+        fn agent_get_task(&self, _task_id: &str) -> Result<Value, RuntimeError> {
+            unsupported()
+        }
         fn agent_execute_target(
             &self,
             _node_fqn: &str,
@@ -525,6 +552,10 @@ mod default_seam_tests {
         assert!(host
             .agent_invoke_plugin("session", "plugin", "node", payload.clone())
             .is_err());
+        assert!(host
+            .agent_start_task("session", "plugin", "node", payload.clone())
+            .is_err());
+        assert!(host.agent_get_task("task-1").is_err());
         assert!(host
             .agent_execute_target("plugin::node", payload.clone())
             .is_err());

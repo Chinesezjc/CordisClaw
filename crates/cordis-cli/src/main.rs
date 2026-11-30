@@ -853,6 +853,10 @@ fn run_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 eprintln!("draft saved: {path} (working tree left untouched)");
             }
             shutdown_host.write_shutdown_memory();
+            // Cancel/join background tasks before the process goes away: a
+            // task still inside a plugin dylib must not be left running into
+            // an unloaded image. Bounded by the pool's shutdown timeout.
+            shutdown_host.shutdown_tasks();
             // `exit` 绕过所有 Drop，`RuntimeHost::drop` 的 staged root 回收
             // 不会触发，故信号路径必须显式清一次（该方法幂等）。
             shutdown_host.cleanup_live_snapshot();
@@ -1366,6 +1370,7 @@ fn run_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             if ret > 0 && (pfd.revents & libc::POLLHUP) != 0 {
                 eprintln!("runtime-only: stdin hangup (parent exited), shutting down");
                 park_host.write_shutdown_memory();
+                park_host.shutdown_tasks();
                 std::process::exit(0);
             }
             ticks += 1;

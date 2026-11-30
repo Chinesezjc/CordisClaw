@@ -127,7 +127,8 @@
 | `crates/cordis-runtime/src/service/graph_registry.rs` | 已注册插件/节点图与推导 net 服务：输出 JSON 图模型与自包含 HTML 可视化；多 producer 排序稳定（P1-50）、cycle 节点 topo_level=usize::MAX（P1-51） | `GraphRegistry::render_registered_nodes_html()`、`GraphRegistry::render_registered_net_html()` |
 | `crates/cordis-runtime/src/service/html_render.rs` | HTML 转义与嵌套元素渲染 helper | `escape_html`、`text`、`raw` |
 | `crates/cordis-runtime/src/service/supervisor.rs` | startup 服务监管的纯策略与探针：端口 bind 探针、`ServiceThreads` 存活计数、grace/退避/连续失败状态机、`restart_outcome` 对插件 `ok:false` 的判定 | `ServiceSupervisorConfig`、`probe_service()`、`ServiceRecord::observe()`、`restart_outcome()` |
-| `crates/cordis-runtime/src/service/mod.rs` | Service 模块导出聚合 | `pub mod doc_registry/graph_registry/html_render/supervisor` |
+| `crates/cordis-runtime/src/service/mod.rs` | Service 模块导出聚合 | `pub mod doc_registry/graph_registry/html_render/supervisor/tasks` |
+| `crates/cordis-runtime/src/service/tasks.rs` | `start_task` 的有界后台任务池：4 worker + 32 队列、任务注册表与保留策略、shutdown 取消/join、任务全程的插件库租约 | `TaskPool::submit()`、`TaskPool::get()`、`TaskPool::shutdown()`、`TaskStatus`、`TaskState`、`TaskRunner` |
 
 ## 8. Crate 根与 CLI
 

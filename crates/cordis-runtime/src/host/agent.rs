@@ -308,6 +308,37 @@ impl RuntimeHost {
             .is_some_and(|node| node.live)
     }
 
+    /// Hand one plugin invocation to the background task pool.
+    ///
+    /// The snapshot is captured here, so the task runs against the plugin set
+    /// that was live when it was started even if a reload lands mid-flight.
+    /// The runner re-applies the caller's session gate on the worker thread.
+    pub(crate) fn start_background_task(
+        &self,
+        session_id: &str,
+        plugin_path: &str,
+        node_id: &str,
+        payload: String,
+    ) -> Result<TaskStatus, RuntimeError> {
+        let runner = Arc::new(SnapshotTaskRunner {
+            snapshot: self.current_snapshot(),
+            session_kind: self.session_kind(session_id),
+        });
+        self.tasks
+            .submit(session_id, plugin_path, node_id, payload, runner)
+    }
+
+    /// Read a background task's record, if retention still keeps it.
+    pub(crate) fn get_background_task(&self, task_id: &str) -> Option<TaskStatus> {
+        self.tasks.get(task_id)
+    }
+
+    /// Cancel queued tasks, wait (bounded) for running ones, join the workers.
+    /// Returns how many tasks were cancelled.
+    pub fn shutdown_tasks(&self) -> usize {
+        self.tasks.shutdown()
+    }
+
     /// The structural facts about the caller's neighbourhood.
     ///
     /// Pure edges, no labels: who created me, who I created, who shares my
@@ -1068,5 +1099,45 @@ fn unknown_team_member(target: &str) -> RuntimeError {
             "unknown session {target}: it is not in your reachable set. \
              Call my_team first to see who you know."
         ),
+    }
+}
+
+/// Runs one background task against the snapshot captured at submit time.
+///
+/// Pinning the snapshot keeps the staged artifact directory (and therefore the
+/// plugin image path) alive until the task is dropped, on top of the dylib
+/// lease the task pool takes. The session-scoped channel gate is re-applied
+/// here, on the worker thread, so a task cannot outlive the decision the tool
+/// entry made.
+struct SnapshotTaskRunner {
+    snapshot: Arc<RuntimeSnapshot>,
+    /// Caller's session kind at submit time (`plugin_iteration` /
+    /// `runtime_shell`). `None` = this host cannot tell, so only the
+    /// accessibility gate applies.
+    session_kind: Option<String>,
+}
+
+impl crate::service::tasks::TaskRunner for SnapshotTaskRunner {
+    fn invoke(
+        &self,
+        session_id: &str,
+        plugin_path: &str,
+        node_id: &str,
+        payload: &str,
+    ) -> Result<Value, RuntimeError> {
+        let node = self
+            .snapshot
+            .plugin_registry()
+            .get(plugin_path)
+            .and_then(|plugin| plugin.docs)
+            .and_then(|docs| docs.nodes.into_iter().find(|node| node.id == node_id));
+        let kind = self.session_kind.as_deref();
+        let check = crate::agent_tools::guard_iteration_channel_speak;
+        let guarded = check(session_id, kind, plugin_path, node_id, node.as_ref());
+        guarded?;
+        let response = self
+            .snapshot
+            .invoke(plugin_path, node_id, payload.to_string())?;
+        crate::service::tasks::task_outcome_from_payload(&response.payload)
     }
 }

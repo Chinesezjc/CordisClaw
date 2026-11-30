@@ -33,6 +33,95 @@ static HELD_PLUGIN_LIBRARIES: OnceLock<Mutex<HashMap<String, LoadedDylibApi>>> =
 /// before the runtime gives up, keeps the mapping, and says so.
 pub const THREAD_JOIN_TIMEOUT_MS: u64 = 5_000;
 
+/// How often the unload path re-checks background-task leases.
+const TASK_LEASE_POLL_MS: u64 = 5;
+
+/// Live leases on a plugin's dylib, keyed by plugin path.
+///
+/// `invoke` opens a handle per call and keeps it mapped for that call, so the
+/// code is already safe while the call runs. This registry covers the other
+/// half: the *held* handle in [`HELD_PLUGIN_LIBRARIES`] must not be dropped by
+/// a reload while a background task may still enter the plugin. A task takes a
+/// lease at submit and drops it when the job is dropped (finished or
+/// cancelled), and [`unload_plugin_library_with_timeout`] waits for the count
+/// to reach zero before it unloads.
+static TASK_LIBRARY_LEASES: OnceLock<Mutex<HashMap<String, usize>>> = OnceLock::new();
+
+fn task_leases_lock() -> std::sync::MutexGuard<'static, HashMap<String, usize>> {
+    TASK_LIBRARY_LEASES
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+}
+
+/// A background task's claim on a plugin dylib.
+///
+/// Held for as long as the queued or running job exists, so a reload can see
+/// that unloading now would leave code a worker may still execute.
+#[derive(Debug)]
+pub struct TaskLibraryLease {
+    plugin_path: String,
+}
+
+impl TaskLibraryLease {
+    pub fn acquire(plugin_path: &str) -> Self {
+        *task_leases_lock()
+            .entry(plugin_path.to_string())
+            .or_insert(0) += 1;
+        Self {
+            plugin_path: plugin_path.to_string(),
+        }
+    }
+}
+
+impl Drop for TaskLibraryLease {
+    fn drop(&mut self) {
+        let mut leases = task_leases_lock();
+        let remaining = leases
+            .get(&self.plugin_path)
+            .copied()
+            .unwrap_or(0)
+            .saturating_sub(1);
+        if remaining == 0 {
+            leases.remove(&self.plugin_path);
+        } else {
+            leases.insert(self.plugin_path.clone(), remaining);
+        }
+    }
+}
+
+/// Number of live background-task leases on `plugin_path`.
+pub fn task_library_lease_count(plugin_path: &str) -> usize {
+    task_leases_lock().get(plugin_path).copied().unwrap_or(0)
+}
+
+/// Whether a background task currently claims `plugin_path`'s dylib.
+pub fn is_plugin_library_leased(plugin_path: &str) -> bool {
+    task_library_lease_count(plugin_path) > 0
+}
+
+/// Wait until no background task leases `plugin_path`.
+///
+/// `true` means the caller may unload. `false` means a task outlived the
+/// timeout: the mapping is retained (the caller must not drop it) and a
+/// diagnostic names the plugin and the number of tasks.
+fn wait_for_task_leases(plugin_path: &str, timeout_ms: u64) -> bool {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
+    loop {
+        let leased = task_library_lease_count(plugin_path);
+        if leased == 0 {
+            return true;
+        }
+        if std::time::Instant::now() >= deadline {
+            eprintln!(
+                "plugin {plugin_path} still has {leased} background task(s); retained until they finish"
+            );
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(TASK_LEASE_POLL_MS));
+    }
+}
+
 /// Access the held-library map with a tolerant lock policy: a poisoned lock
 /// is recovered (the underlying data is invariant-free — it's a keep-alive
 /// registry). Previously we called `.lock().unwrap()`, which turned any
@@ -131,7 +220,15 @@ pub fn unload_plugin_library(plugin_path: &str) {
 /// [`unload_plugin_library`] with an explicit join timeout (tests use a short
 /// one to exercise the "threads refused to exit" fallback without waiting the
 /// production five seconds).
+///
+/// A plugin claimed by a background task is not unloaded at all: the wait is
+/// bounded by `timeout_ms`, and on timeout the held handle stays in place so
+/// worker code can still execute it. The task pool owns the claim and releases
+/// it when the job finishes or is cancelled.
 pub fn unload_plugin_library_with_timeout(plugin_path: &str, timeout_ms: u64) {
+    if !wait_for_task_leases(plugin_path, timeout_ms) {
+        return;
+    }
     let held = held_libraries_lock().remove(plugin_path);
     held.into_iter()
         .for_each(|dylib| unload_joined_with_timeout(dylib, timeout_ms));
@@ -738,6 +835,61 @@ mod loaded_entry_invariant_tests {
                 .expect_err("missing abi_fingerprint must error");
             let is_expected = matches!(&err, RuntimeError::Invariant { message } if message.contains("missing abi_fingerprint") && message.contains("inv/nofp"));
             assert!(is_expected, "wrong variant: {err:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod task_library_lease_tests {
+    use super::*;
+
+    fn time_fixture() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/artifacts")
+            .join(format!("time{}", std::env::consts::DLL_SUFFIX))
+    }
+
+    /// A lease counts per plugin path and only disappears with the last one.
+    #[test]
+    fn leases_reference_count_per_plugin() {
+        let first = TaskLibraryLease::acquire("lease/counter");
+        let second = TaskLibraryLease::acquire("lease/counter");
+        assert_eq!(task_library_lease_count("lease/counter"), 2);
+        assert!(is_plugin_library_leased("lease/counter"));
+        drop(first);
+        assert_eq!(task_library_lease_count("lease/counter"), 1);
+        drop(second);
+        assert_eq!(task_library_lease_count("lease/counter"), 0);
+        assert!(!is_plugin_library_leased("lease/counter"));
+        // An unrelated path is untouched.
+        assert_eq!(task_library_lease_count("lease/other"), 0);
+    }
+
+    /// While a task leases the plugin, `unload` waits and then leaves the held
+    /// handle in place; once the lease is dropped the handle goes away.
+    #[test]
+    fn a_lease_blocks_unload_until_it_is_released() {
+        // Gate on fixture loadability so a cross-arch host is a no-op rather
+        // than a failure (same pattern as the invariant tests above).
+        for mut loaded in LoadedDylibApi::open(&time_fixture()).into_iter() {
+            loaded.set_unload_policy(UnloadPolicy::Retain);
+            hold_plugin_library("lease/hold", loaded);
+            assert!(is_plugin_library_held("lease/hold"));
+
+            let lease = TaskLibraryLease::acquire("lease/hold");
+            // Short timeout: the poll loop runs, then gives up and retains.
+            unload_plugin_library_with_timeout("lease/hold", 20);
+            assert!(
+                is_plugin_library_held("lease/hold"),
+                "a leased plugin must not be unloaded"
+            );
+
+            drop(lease);
+            unload_plugin_library_with_timeout("lease/hold", 20);
+            assert!(
+                !is_plugin_library_held("lease/hold"),
+                "an unleased plugin is unloaded"
+            );
         }
     }
 }

@@ -2344,6 +2344,24 @@ impl<'a, H: AgentToolHost + ?Sized> AgentBackend for RuntimeShellAgentBackend<'a
                     payload,
                 )
             }
+            AGENT_TOOL_START_TASK => {
+                let args = parse_tool_value_arguments::<StartTaskArgs>(arguments, name)?;
+                let (plugin_path, node_id) = resolve_start_task_target(&args)?;
+                // Same identity plumbing as `invoke_plugin`: the worker plugin
+                // must see the kernel-injected `__meta`, not whatever the model
+                // put in the payload. Without it a channel/ops plugin would
+                // treat the background caller as a CLI operator.
+                let payload = self.host.inject_turn_meta(
+                    self.session_id,
+                    args.payload_json.unwrap_or_else(|| json!({})),
+                );
+                self.host
+                    .agent_start_task(self.session_id, &plugin_path, &node_id, payload)
+            }
+            AGENT_TOOL_GET_TASK => {
+                let args = parse_tool_value_arguments::<GetTaskArgs>(arguments, name)?;
+                self.host.agent_get_task(&args.task_id)
+            }
             AGENT_TOOL_EXECUTE_TARGET => {
                 let args = parse_tool_value_arguments::<ExecuteTargetArgs>(arguments, name)?;
                 self.host
@@ -3155,6 +3173,60 @@ struct SendToSessionArgs {
     message: String,
 }
 
+/// Arguments for `start_task`: `node_fqn`, or `plugin_path` + `node_id`.
+#[derive(serde::Deserialize)]
+struct StartTaskArgs {
+    #[serde(default)]
+    node_fqn: Option<String>,
+    #[serde(default)]
+    plugin_path: Option<String>,
+    #[serde(default)]
+    node_id: Option<String>,
+    #[serde(default)]
+    payload_json: Option<Value>,
+}
+
+/// Arguments for `get_task`.
+#[derive(serde::Deserialize)]
+struct GetTaskArgs {
+    task_id: String,
+}
+
+/// Resolve the two target shapes `start_task` accepts.
+///
+/// `node_fqn` is `"<plugin>::<node>"`; the split form is the same pair the
+/// `invoke_plugin` tool takes. Split out so each malformed-argument message is
+/// unit-testable byte for byte.
+fn resolve_start_task_target(args: &StartTaskArgs) -> Result<(String, String), RuntimeError> {
+    match args.node_fqn.as_deref() {
+        Some(fqn) => {
+            let (plugin_path, node_id) =
+                fqn.split_once("::")
+                    .ok_or_else(|| RuntimeError::InvalidArgument {
+                        message: format!(
+                            "start_task node_fqn must be \"<plugin>::<node>\", got {fqn}"
+                        ),
+                    })?;
+            Ok((plugin_path.to_string(), node_id.to_string()))
+        }
+        None => {
+            let plugin_path =
+                args.plugin_path
+                    .as_deref()
+                    .ok_or_else(|| RuntimeError::InvalidArgument {
+                        message: "start_task needs node_fqn or plugin_path".to_string(),
+                    })?;
+            let node_id = args
+                .node_id
+                .as_deref()
+                .ok_or_else(|| RuntimeError::InvalidArgument {
+                    message: "start_task needs node_id when plugin_path is given".to_string(),
+                })?;
+            Ok((plugin_path.to_string(), node_id.to_string()))
+        }
+    }
+}
+
 fn shell_agent_tools() -> Vec<AgentToolSpec> {
     vec![
         AgentToolSpec {
@@ -3271,6 +3343,40 @@ fn shell_agent_tools() -> Vec<AgentToolSpec> {
                     }
                 },
                 "required": ["plugin_path", "node_id", "payload_json"],
+                "additionalProperties": false,
+            }),
+        },
+        AgentToolSpec {
+            name: AGENT_TOOL_START_TASK,
+            description: "Run one plugin node in the background instead of blocking the turn. \
+                          Returns {task_id, state: \"running\"} immediately; poll get_task(task_id) \
+                          until the state is done, failed or cancelled. Channel nodes \
+                          (qq_send, feishu_send, …) and service nodes are refused: they \
+                          speak into a room or own a long-running lifecycle.",
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "node_fqn": { "type": "string", "description": "\"<plugin>::<node>\", e.g. \"expr::expr_entry\"." },
+                    "plugin_path": { "type": "string", "description": "Plugin path; use with node_id when node_fqn is omitted." },
+                    "node_id": { "type": "string" },
+                    "payload_json": {
+                        "type": "object",
+                        "description": "JSON object payload for the background invoke."
+                    }
+                },
+                "additionalProperties": false,
+            }),
+        },
+        AgentToolSpec {
+            name: AGENT_TOOL_GET_TASK,
+            description: "Read a background task by id: state running|done|failed|cancelled, \
+                          its result JSON (or null), the error text, and started/finished timestamps.",
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "task_id": { "type": "string" }
+                },
+                "required": ["task_id"],
                 "additionalProperties": false,
             }),
         },
@@ -4014,6 +4120,33 @@ mod tests {
             }))
         }
 
+        fn agent_start_task(
+            &self,
+            _session_id: &str,
+            plugin_path: &str,
+            node_id: &str,
+            payload_json: Value,
+        ) -> Result<Value, RuntimeError> {
+            Ok(json!({
+                "task_id": "fake-task-1",
+                "state": "running",
+                "plugin_path": plugin_path,
+                "node_id": node_id,
+                "payload": payload_json,
+            }))
+        }
+
+        fn agent_get_task(&self, task_id: &str) -> Result<Value, RuntimeError> {
+            Ok(json!({
+                "task_id": task_id,
+                "state": "done",
+                "result": {"ok": true},
+                "error": null,
+                "started_at_ms": 1,
+                "finished_at_ms": 2,
+            }))
+        }
+
         fn agent_execute_target(
             &self,
             node_fqn: &str,
@@ -4364,6 +4497,110 @@ mod tests {
         }
         .system_prompt();
         assert!(!bare.contains(PLUGIN_HINT_SCOPE_RULE));
+    }
+
+    fn task_backend<'a>(host: &'a FakeHost) -> RuntimeShellAgentBackend<'a, FakeHost> {
+        RuntimeShellAgentBackend {
+            host,
+            session_id: "task-session",
+            soul_key: String::new(),
+        }
+    }
+
+    #[test]
+    fn start_task_dispatches_both_target_shapes() {
+        let host = FakeHost::default();
+        let mut backend = task_backend(&host);
+        let value = backend
+            .execute_tool(
+                AGENT_TOOL_START_TASK,
+                json!({"node_fqn": "expr::expr_entry", "payload_json": {"n": 1}}),
+                &mut Vec::new(),
+            )
+            .expect("start_task by fqn");
+        assert_eq!(value["task_id"], "fake-task-1");
+        assert_eq!(value["state"], "running");
+        assert_eq!(value["plugin_path"], "expr");
+        assert_eq!(value["node_id"], "expr_entry");
+        assert_eq!(value["payload"], json!({"n": 1}));
+
+        // Split form without a payload: the worker gets an empty object, the
+        // same default `invoke_plugin` uses.
+        let value = backend
+            .execute_tool(
+                AGENT_TOOL_START_TASK,
+                json!({"plugin_path": "qq", "node_id": "qq_get_reply_policy"}),
+                &mut Vec::new(),
+            )
+            .expect("start_task by plugin path");
+        assert_eq!(value["plugin_path"], "qq");
+        assert_eq!(value["node_id"], "qq_get_reply_policy");
+        assert_eq!(value["payload"], json!({}));
+    }
+
+    #[test]
+    fn start_task_rejects_malformed_targets_byte_exactly() {
+        let host = FakeHost::default();
+        let mut backend = task_backend(&host);
+        let mut err = |args: Value| {
+            backend
+                .execute_tool(AGENT_TOOL_START_TASK, args, &mut Vec::new())
+                .expect_err("malformed target")
+                .to_string()
+        };
+        assert_eq!(
+            err(json!({"node_fqn": "no-separator"})),
+            "invalid argument: start_task node_fqn must be \"<plugin>::<node>\", got no-separator"
+        );
+        assert_eq!(
+            err(json!({"node_id": "echo"})),
+            "invalid argument: start_task needs node_fqn or plugin_path"
+        );
+        assert_eq!(
+            err(json!({"plugin_path": "demo"})),
+            "invalid argument: start_task needs node_id when plugin_path is given"
+        );
+    }
+
+    #[test]
+    fn get_task_dispatches_the_id_to_the_host() {
+        let host = FakeHost::default();
+        let mut backend = task_backend(&host);
+        let value = backend
+            .execute_tool(
+                AGENT_TOOL_GET_TASK,
+                json!({"task_id": "task-7"}),
+                &mut Vec::new(),
+            )
+            .expect("get_task");
+        assert_eq!(value["task_id"], "task-7");
+        assert_eq!(value["state"], "done");
+        assert_eq!(value["result"], json!({"ok": true}));
+        assert!(value["error"].is_null());
+    }
+
+    #[test]
+    fn background_task_tools_are_advertised() {
+        let tools = shell_agent_tools();
+        let start = tools
+            .iter()
+            .find(|tool| tool.name == AGENT_TOOL_START_TASK)
+            .expect("start_task must be advertised");
+        assert_eq!(start.parameters["additionalProperties"], json!(false));
+        let start_properties = start.parameters["properties"].to_string();
+        assert!(start_properties.contains("node_fqn"), "{start_properties}");
+        assert!(
+            start_properties.contains("plugin_path"),
+            "{start_properties}"
+        );
+        assert_eq!(start.parameters.get("required"), None);
+
+        let get = tools
+            .iter()
+            .find(|tool| tool.name == AGENT_TOOL_GET_TASK)
+            .expect("get_task must be advertised");
+        assert_eq!(get.parameters["required"], json!(["task_id"]));
+        assert_eq!(get.parameters["additionalProperties"], json!(false));
     }
 
     /// 没有 persona / hints 的渠道也必须带上 conduct 契约。
