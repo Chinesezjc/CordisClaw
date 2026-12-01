@@ -637,6 +637,15 @@ impl RuntimeHost {
             changed_plugin_reasons: report.changed_plugin_reasons.clone(),
         });
         self.kernel.record_plugin_iteration_outcome(&result);
+        // The blocked record already has an audit directory; approval is the
+        // promote, so make the durable verdict say `Promoted` instead of
+        // leaving a stale `Blocked` next to a live snapshot.
+        let diagnostic = crate::iteration::audit::update_iteration_verdict(
+            &self.data_dir(),
+            iteration_id,
+            result.final_verdict,
+        );
+        crate::iteration::audit::emit_diagnostic(diagnostic);
         Ok(result)
     }
 

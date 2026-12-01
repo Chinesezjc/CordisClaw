@@ -45,6 +45,8 @@ pub trait IterationRunner: Send + Sync {
 /// a host implements it by exposing capabilities (not its internals).
 pub trait IterationHost: Send + Sync {
     fn fixtures_root(&self) -> &std::path::Path;
+    /// Workspace `data/` directory, where per-iteration audit records live.
+    fn data_dir(&self) -> std::path::PathBuf;
     fn snapshot_root(&self) -> &std::path::Path;
     fn kernel(&self) -> &RuntimeKernel;
     fn current_snapshot(&self) -> std::sync::Arc<crate::host::RuntimeSnapshot>;
@@ -105,6 +107,9 @@ pub trait IterationHost: Send + Sync {
 impl IterationHost for RuntimeHost {
     fn fixtures_root(&self) -> &std::path::Path {
         RuntimeHost::fixtures_root(self)
+    }
+    fn data_dir(&self) -> std::path::PathBuf {
+        RuntimeHost::data_dir(self)
     }
     fn snapshot_root(&self) -> &std::path::Path {
         RuntimeHost::snapshot_root(self)

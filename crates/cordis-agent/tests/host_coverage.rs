@@ -1371,6 +1371,13 @@ fn host_iterate_plugins_agent_failure_surfaces_enriched_error() {
         None => std::env::remove_var("CORDIS_CONFIG_DIR"),
     }
 
+    // This test boots the real fixtures tree, so point the audit records at a
+    // tempdir: a failing iteration must not leave `data/iterations` behind in
+    // the checkout. `CORDIS_DATA_DIR` is process-global and `#[serial]` keeps
+    // any other test from observing it; restore it right after the call.
+    let data_temp = TempDir::new().expect("data tempdir");
+    let prev_data = std::env::var_os("CORDIS_DATA_DIR");
+    std::env::set_var("CORDIS_DATA_DIR", data_temp.path());
     // No edit_plan → agent-driven path. The agent's first (and only) send hits
     // the dead endpoint and fails; the iteration rolls back.
     let result = host
@@ -1386,6 +1393,24 @@ fn host_iterate_plugins_agent_failure_surfaces_enriched_error() {
             quality_score: Some(95),
         })
         .expect("iteration returns a result even when the agent fails");
+    match prev_data {
+        Some(value) => std::env::set_var("CORDIS_DATA_DIR", value),
+        None => std::env::remove_var("CORDIS_DATA_DIR"),
+    }
+
+    // The rolled-back iteration still wrote an audit record, into the tempdir.
+    let audit = data_temp
+        .path()
+        .join("iterations")
+        .join(&result.iteration_id);
+    let audit_result: serde_json::Value =
+        serde_json::from_slice(&fs::read(audit.join("result.json")).expect("result.json"))
+            .expect("result json");
+    assert_eq!(audit_result["verdict"], "RolledBack");
+    assert_eq!(
+        fs::read_to_string(audit.join("patch.diff")).expect("patch.diff"),
+        ""
+    );
 
     assert_eq!(
         result.final_verdict,

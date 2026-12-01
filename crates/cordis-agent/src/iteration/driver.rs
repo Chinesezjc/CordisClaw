@@ -5,6 +5,7 @@ use cordis_runtime::agent_api::AgentTranscriptEntry;
 use cordis_runtime::core::error::RuntimeError;
 use cordis_runtime::execution::engine::ExecutionOutput;
 use cordis_runtime::host::*;
+use cordis_runtime::iteration::audit;
 use cordis_runtime::kernel::plugin_iteration::*;
 use cordis_runtime::kernel::verifier::{
     hash_source_tree, CommandVerifier, VerificationReport, VerifyOptions,
@@ -40,6 +41,14 @@ pub fn iterate_plugins<H: IterationHost>(
         .kernel()
         .begin_plugin_iteration(snapshot.as_ref(), &request)?;
     let iteration_id = prepared.iteration_id.clone();
+    // Audit clocks: wall clock for `meta.json`, monotonic for `elapsed_ms`.
+    let started_at_ms = now_ms();
+    let started = std::time::Instant::now();
+    // Snapshot the allowed plugin roots BEFORE the agent touches them. Taking
+    // it after the edit would compare the tree with itself and produce an empty
+    // patch for every iteration.
+    let audit_before =
+        audit::snapshot_plugin_roots(host.fixtures_root(), &prepared.allowed_plugin_roots);
 
     // Wrap the entire iteration body in a panic guard: if any step panics
     // (e.g. inside the agent loop, rebuild, or verification), we catch it
@@ -234,6 +243,16 @@ pub fn iterate_plugins<H: IterationHost>(
             }
 
             // Step 7: Promote or rollback (always runs, even after stage errors).
+            //
+            // The audit "after" snapshot is taken here, before the verdict's
+            // side effects: promote leaves the working tree unchanged, while
+            // rollback restores it. Capturing before the restore records what
+            // the iteration actually changed for BOTH outcomes instead of an
+            // always-empty diff on rollback.
+            let audit_after = audit::snapshot_plugin_roots(
+                host.fixtures_root(),
+                &state.prepared.allowed_plugin_roots,
+            );
             let _final_verdict = finalize_plugin_iteration(host, &mut state)?;
 
             let net_output = ExecutionOutput {
@@ -251,7 +270,32 @@ pub fn iterate_plugins<H: IterationHost>(
                 keyed_outcomes: std::collections::BTreeMap::new(),
                 metrics: cordis_runtime::execution::engine::ExecutionMetrics::default(),
             };
-            state.into_result(net_output)
+            let result = state.into_result(net_output)?;
+            let verification = result.verification.as_ref();
+            let facts = audit::IterationAuditFacts {
+                iteration_id: &result.iteration_id,
+                verdict: result.final_verdict,
+                summary: &result.summary,
+                changed_paths: &result.changed_paths,
+                elapsed_ms: started.elapsed().as_millis(),
+                tests_passed: verification.map(|report| report.input.tests_passed),
+                safety_passed: verification.map(|report| report.input.safety_checks_passed),
+                error: result.blocked_reason.as_deref(),
+                plugin_path: &result.root_plugin_path,
+                origin_session_id,
+                started_at_ms,
+                finished_at_ms: now_ms(),
+            };
+            // Best effort by contract: a failed snapshot or write prints one
+            // diagnostic line and the promote result is returned unchanged.
+            let diagnostic = audit::record_iteration(
+                &host.data_dir(),
+                &facts,
+                audit_before.as_ref().map_err(String::as_str),
+                audit_after.as_ref().map_err(String::as_str),
+            );
+            audit::emit_diagnostic(diagnostic);
+            Ok(result)
         }));
 
     host.kernel().finish_plugin_iteration(&iteration_id);

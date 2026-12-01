@@ -3685,7 +3685,7 @@ When the user asks you to add a feature or fix a bug in a plugin:\n\
 2. Call `request_iteration(plugin_path, instruction)` to start a PluginIteration session.\n\
    This snapshots the plugin, scopes edits to the subtree, and enables rollback on failure.\n\
 3. Inside the iteration, edit, build, test, and reload using iteration tools.\n\
-4. The iteration auto-commits on success or rolls back on failure.\n\
+4. The iteration never commits to git: a successful change stays in the working tree, and a failed one is rolled back. Every iteration writes an audit record (summary.txt, patch.diff, result.json, meta.json) under `data/iterations/<iteration_id>/`.\n\
 You cannot edit plugin code directly — always use request_iteration.\n\
 \n\
 Missing a capability is a task, not a refusal.\n\
@@ -4387,6 +4387,43 @@ mod tests {
             "create_plugin",
             "request_iteration(plugin_path, instruction)",
             "reload_runtime, then do the original thing",
+        ] {
+            assert!(prompt.contains(marker), "missing {marker}: {prompt}");
+        }
+    }
+
+    /// The prompt must not promise a git commit the pipeline never performs.
+    ///
+    /// It used to say "the iteration auto-commits on success"; nothing in the
+    /// runtime ever ran `git commit`, so the model told operators a change was
+    /// committed when it was only sitting in the working tree. The accurate
+    /// description is the working-tree/audit-record one.
+    #[test]
+    fn system_prompt_describes_the_working_tree_not_a_fake_commit() {
+        let host = FakeHost {
+            persona: None,
+            hints: Vec::new(),
+            caller: None,
+            routed: std::sync::Mutex::new(Vec::new()),
+            media_dir: std::path::PathBuf::new(),
+            spill_path: None,
+            digest: None,
+        };
+        let backend = RuntimeShellAgentBackend {
+            host: &host,
+            session_id: "prompt-audit",
+            soul_key: String::new(),
+        };
+        let prompt = backend.system_prompt();
+        assert!(
+            !prompt.contains("auto-commits"),
+            "the prompt still promises a git commit: {prompt}"
+        );
+        for marker in [
+            "never commits to git",
+            "stays in the working tree",
+            "data/iterations/<iteration_id>/",
+            "patch.diff",
         ] {
             assert!(prompt.contains(marker), "missing {marker}: {prompt}");
         }

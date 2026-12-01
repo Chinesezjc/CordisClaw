@@ -1726,7 +1726,14 @@ impl RuntimeHost {
 
     /// Workspace-root-relative `data/` directory. Public because the
     /// inbox loop (pending-message spill) and soul storage share it.
+    ///
+    /// `CORDIS_DATA_DIR` overrides it, mirroring `CORDIS_CONFIG_DIR`: tests and
+    /// embeddings that boot the real fixtures tree must be able to keep audit
+    /// records out of the checkout's `data/`.
     pub fn data_dir(&self) -> PathBuf {
+        if let Some(dir) = std::env::var_os("CORDIS_DATA_DIR").filter(|value| !value.is_empty()) {
+            return PathBuf::from(dir);
+        }
         self.fixtures_root
             .parent()
             .map(|p| p.to_path_buf())

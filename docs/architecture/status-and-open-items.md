@@ -2,7 +2,7 @@
 
 ## 1. 判定口径
 
-- 本文基于当前仓库现状整理，最近更新：2026-11-30。
+- 本文基于当前仓库现状整理，最近更新：2026-12-01。
 - 历史规划蓝图已经吸收进 [design-blueprint.md](./design-blueprint.md)，因此本文结论来自三类证据的交叉比对：
   - 设计蓝图：[design-blueprint.md](./design-blueprint.md)
   - 架构文档：[system-overview.md](./system-overview.md)、[contracts-and-loading.md](./contracts-and-loading.md)、[runtime-semantics.md](./runtime-semantics.md)、[maintenance-guide.md](./maintenance-guide.md)
@@ -34,6 +34,42 @@
 | CI | 已完成 | GitHub Actions（`.github/workflows/ci.yml`）：push main + PR 触发，ubuntu-latest 上执行 raw-thread 契约扫描（`scripts/check_raw_threads.py` + 样例测试）/ fmt / clippy `-D warnings` / prepare-artifacts / build / test（并行）；x86_64-linux 门控恒真，dylib 集成测试全量执行，fixture 插件经 `prepare-artifacts` 预构建并由 rust-cache 缓存。并行安全：snapshot 目录名带创建者 pid，boot 的 stale 清理只删已死进程的残留（`cleanup_stale_snapshot_dirs`）；mock LLM server accept 超时 CI 下 900s / 本地 30s（`mock_llm_accept_timeout`，冷缓存 runner 上迭代测试中途 cargo build 远超 30s）。工具链由 `rust-toolchain.toml` 钉在 1.97.1，CI 同步 `toolchain: 1.97.1`（见 5.2.53）；fixtures 测试（12 个 member + 10 个 excluded expr 子 crate + root 占位）由 `scripts/test-fixtures.sh` 跑进同一 job（见 5.2.54） |
 
 ## 3. 已完成
+
+### 3.0d 插件迭代审计记录（2026-12-01）
+
+**缺口**：11-27 起 11 次 `Promoted`，但 `fixtures/plugins` 只有一次人工提交，
+代码里没有任何 `git commit` 调用——迭代改完就把改动留在工作区，promote 之后
+既无法回答"改了哪几行"，也无法单独回滚。系统提示词还写着
+"The iteration auto-commits on success"，与实现相反。
+
+**修复**：`crates/cordis-runtime/src/iteration/audit.rs` 在每次迭代收尾写
+`data/iterations/<iteration_id>/`：
+
+- `summary.txt` — 模型或 driver 定稿的 summary；
+- `patch.diff` — 迭代开始前对 `allowed_plugin_roots` 做文件内容快照，收尾时
+  （promote/rollback 副作用之前）再拍一次，按行生成 unified diff；跳过
+  `target/` 与 `.git`，二进制文件只记 `Binary files differ`；
+- `result.json` — `{iteration_id, verdict, changed_paths, elapsed_ms,
+  tests_passed, safety_passed, error}`；
+- `meta.json` — `{plugin_path, origin_session_id, started_at_ms,
+  finished_at_ms}`。
+
+目录用 `create_dir` 创建，已存在即拒绝覆盖。快照或写盘失败只打印一行
+`[plugin-iteration-audit] <id>: <reason>`，promote 结果原样返回。
+`blocked → approve` 走同一条记录：`update_iteration_verdict` 把
+`result.json` 原地改为 `Promoted`，保留已暂存的 patch。系统提示词改为
+"never commits to git：成功只留在工作区，审计记录在
+`data/iterations/<iteration_id>/`"。
+
+`CORDIS_DATA_DIR` 可覆盖 `RuntimeHost::data_dir()`，让 boot 真实 fixtures 的
+测试把审计写进 tempdir 而不是仓库 `data/`。
+
+测试：`iteration::audit` 21 个单测（快照/跳过 target/新增/修改/删除/二进制/
+无尾换行/目录不覆盖/失败诊断逐字节/approve 改写）；集成
+`iterate_plugins_full_promote_path_with_canary_replay`（四文件 + patch 含真实
+新增行）、`iterate_plugins_promotes_even_when_the_audit_path_is_a_file`
+（promote 不受影响）、`iterate_plugins_blocks_without_canary_then_approve_promotes`
+（Blocked→Promoted）、`genuine_stage_failure_still_rolls_back`（RolledBack 记录）。
 
 ### 3.0c 构建产物体积治理（2026-11-18）
 

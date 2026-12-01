@@ -1861,7 +1861,7 @@ fn iterate_plugins_reports_infrastructure_failure_on_enospc() {
 #[test]
 
 fn genuine_stage_failure_still_rolls_back() {
-    let (_temp, fixtures) = setup_empty_fixture();
+    let (temp, fixtures) = setup_empty_fixture();
     let host = RuntimeHost::boot(&fixtures).expect("host should boot on empty index");
 
     // 不注入 ENOSPC；改一个策略禁止的路径（crates/ 属 forbidden_prefixes），
@@ -1902,6 +1902,27 @@ fn genuine_stage_failure_still_rolls_back() {
         before.iteration_rollback_total + 1,
         "a genuine failure still counts as a rollback"
     );
+
+    // A rolled-back iteration is auditable too: the directory and result.json
+    // exist even though the workspace restore already emptied the patch.
+    let audit = temp
+        .path()
+        .join("data/iterations")
+        .join(&result.iteration_id);
+    assert!(audit.is_dir(), "missing audit dir {audit:?}");
+    let audit_result: serde_json::Value =
+        serde_json::from_slice(&fs::read(audit.join("result.json")).expect("result.json"))
+            .expect("result json");
+    assert_eq!(audit_result["verdict"], "RolledBack");
+    assert!(audit_result["error"]
+        .as_str()
+        .is_some_and(|reason| reason.contains("outside the plugin iteration surface")));
+    assert_eq!(
+        fs::read_to_string(audit.join("patch.diff")).expect("patch.diff"),
+        ""
+    );
+    assert!(audit.join("summary.txt").is_file());
+    assert!(audit.join("meta.json").is_file());
 }
 
 #[test]

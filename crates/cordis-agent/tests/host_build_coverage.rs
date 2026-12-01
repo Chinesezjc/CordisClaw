@@ -399,7 +399,7 @@ fn iteration_request(edit_plan: PluginEditPlan) -> KernelPluginIterationRequest 
 #[test]
 fn iterate_plugins_full_promote_path_with_canary_replay() {
     let updated = format!("{MINI_SUMMARY} (promoted)");
-    let (_temp, fixtures) = setup_minimal_workspace(MINI_SUMMARY);
+    let (temp, fixtures) = setup_minimal_workspace(MINI_SUMMARY);
     let host = boot_and_seed(&fixtures);
     let journal = journal_path(&host.status().snapshot_root);
 
@@ -414,8 +414,27 @@ fn iterate_plugins_full_promote_path_with_canary_replay() {
         Some("pong")
     );
 
+    // Two edits to the same file: flip the summary and add a marker line. The
+    // marker is what the audit patch must show as a real added line.
+    let mut plan = summary_edit_plan(MINI_SUMMARY, &updated);
+    plan.operations.push(PluginEditOperation {
+        path: "plugins/mini/src/lib.rs".to_string(),
+        kind: PluginEditOpKind::ReplaceExact,
+        expected_old_string: Some(
+            "//! mini plugin — a tiny echo node for build-chain coverage.".to_string(),
+        ),
+        expected_sha256: None,
+        new_content: Some(
+            "//! mini plugin — a tiny echo node for build-chain coverage.\n// audit marker"
+                .to_string(),
+        ),
+        pointer: None,
+        dotted_key: None,
+        value: None,
+    });
+
     let result = host
-        .iterate_plugins(iteration_request(summary_edit_plan(MINI_SUMMARY, &updated)))
+        .iterate_plugins(iteration_request(plan))
         .expect("iteration should complete");
 
     assert_eq!(
@@ -469,6 +488,71 @@ fn iterate_plugins_full_promote_path_with_canary_replay() {
         history[0].final_verdict,
         PluginIterationFinalVerdict::Promoted
     );
+
+    // A promoted iteration leaves a durable audit record: four files, a patch
+    // that carries the real added line, and the verdict/tests in result.json.
+    let audit = temp
+        .path()
+        .join("data/iterations")
+        .join(&result.iteration_id);
+    for name in ["summary.txt", "patch.diff", "result.json", "meta.json"] {
+        assert!(audit.join(name).is_file(), "{name} missing in {audit:?}");
+    }
+    let patch = fs::read_to_string(audit.join("patch.diff")).expect("patch.diff");
+    assert!(patch.contains("+// audit marker"), "patch={patch}");
+    assert!(
+        patch.contains(&format!("+            \"{updated}\"")),
+        "patch must contain the flipped summary: {patch}"
+    );
+    let audit_result: Value =
+        serde_json::from_slice(&fs::read(audit.join("result.json")).expect("result.json"))
+            .expect("result json");
+    assert_eq!(audit_result["iteration_id"], result.iteration_id);
+    assert_eq!(audit_result["verdict"], "Promoted");
+    assert_eq!(audit_result["tests_passed"], true);
+    assert!(audit_result["safety_passed"].is_boolean());
+    assert!(audit_result["error"].is_null());
+    assert!(audit_result["changed_paths"]
+        .as_array()
+        .expect("changed paths")
+        .contains(&json!("plugins/mini/src/lib.rs")));
+    let meta: Value =
+        serde_json::from_slice(&fs::read(audit.join("meta.json")).expect("meta.json"))
+            .expect("meta json");
+    assert_eq!(meta["plugin_path"], "mini");
+    assert!(meta["origin_session_id"].is_null());
+    let started = meta["started_at_ms"].as_u64().expect("started_at_ms");
+    let finished = meta["finished_at_ms"].as_u64().expect("finished_at_ms");
+    assert!(finished >= started, "meta={meta}");
+}
+
+// A broken audit path is a diagnostics problem, never a promote problem.
+// `data/iterations` is occupied by a file here, so snapshotting succeeds but
+// the record cannot be created; the iteration must still return `Promoted`.
+#[serial]
+#[test]
+fn iterate_plugins_promotes_even_when_the_audit_path_is_a_file() {
+    let updated = format!("{MINI_SUMMARY} (promoted despite audit)");
+    let (temp, fixtures) = setup_minimal_workspace(MINI_SUMMARY);
+    let host = boot_and_seed(&fixtures);
+    let seed = host
+        .invoke("mini", "mini_echo", json!({}).to_string())
+        .expect("seed invoke");
+    assert!(!seed.payload.is_empty());
+
+    let data = temp.path().join("data");
+    fs::create_dir_all(&data).expect("data");
+    fs::write(data.join("iterations"), "occupied").expect("blocker");
+
+    let result = host
+        .iterate_plugins(iteration_request(summary_edit_plan(MINI_SUMMARY, &updated)))
+        .expect("an audit write failure must not fail the iteration");
+
+    assert_eq!(result.final_verdict, PluginIterationFinalVerdict::Promoted);
+    assert_eq!(
+        fs::read_to_string(data.join("iterations")).expect("blocker survives"),
+        "occupied"
+    );
 }
 
 // Blocked path + approve: with NO seeded invocation and no declared canary
@@ -479,7 +563,7 @@ fn iterate_plugins_full_promote_path_with_canary_replay() {
 #[test]
 fn iterate_plugins_blocks_without_canary_then_approve_promotes() {
     let updated = format!("{MINI_SUMMARY} (blocked-then-approved)");
-    let (_temp, fixtures) = setup_minimal_workspace(MINI_SUMMARY);
+    let (temp, fixtures) = setup_minimal_workspace(MINI_SUMMARY);
     let host = boot_and_seed(&fixtures);
     let journal = journal_path(&host.status().snapshot_root);
 
@@ -513,6 +597,24 @@ fn iterate_plugins_blocks_without_canary_then_approve_promotes() {
         .expect("summary");
     assert_eq!(live_summary, MINI_SUMMARY);
 
+    // The blocked iteration is recorded before approval: result.json says
+    // Blocked and carries the reason, while patch.diff already holds the
+    // staged edit.
+    let audit = temp
+        .path()
+        .join("data/iterations")
+        .join(&result.iteration_id);
+    let blocked_result: Value =
+        serde_json::from_slice(&fs::read(audit.join("result.json")).expect("result.json"))
+            .expect("result json");
+    assert_eq!(blocked_result["verdict"], "Blocked");
+    assert!(blocked_result["error"]
+        .as_str()
+        .is_some_and(|reason| reason.contains("no canary evidence")));
+    assert!(fs::read_to_string(audit.join("patch.diff"))
+        .expect("patch.diff")
+        .contains(&format!("+            \"{updated}\"")));
+
     // Approve → promote the staged candidate.
     let approved = host
         .approve_blocked_iteration(&result.iteration_id)
@@ -525,6 +627,14 @@ fn iterate_plugins_blocks_without_canary_then_approve_promotes() {
     assert!(host.candidate_snapshot().is_none());
     assert!(host.kernel().blocked_iterations().is_empty());
     assert!(!journal.exists());
+
+    // Approval updates the same durable record in place rather than leaving a
+    // stale `Blocked` verdict next to a now-live candidate.
+    let promoted_result: Value =
+        serde_json::from_slice(&fs::read(audit.join("result.json")).expect("result.json"))
+            .expect("result json");
+    assert_eq!(promoted_result["verdict"], "Promoted");
+    assert!(promoted_result["error"].is_null());
 
     let promoted_summary = host
         .current_snapshot()

@@ -7,4 +7,5 @@
 //! a verdict, so a policy change is one edit here instead of six spread across
 //! `host.rs`.
 
+pub mod audit;
 pub(crate) mod report;
