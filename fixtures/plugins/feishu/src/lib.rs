@@ -2225,7 +2225,32 @@ fn should_process(msg: &IncomingMessage) -> bool {
 /// and nobody sees the reply. So the rule rides along with every envelope in
 /// the one-shot `notes` field (context only: never part of `display`, i.e.
 /// never part of the history text).
-const TURN_CONTRACT_NOTE: &str = r#"[turn contract: 这一轮必须以工具调用收尾——要回话就收尾于 {"action":"respond","message":"<回复正文>"}（也可以自己调 feishu_send 主动发）；不说话就 {"action":"suspend"}。只接一句、只吐一个槽、只回一个"嗯"或一个表情，也一样算发言，必须收尾于 respond 的 message：正文不会补发。收尾只有两种：respond 或 suspend，没有第三种——把问题推回给对方、顺口评一句、声明自己不掺和也一样算发言（\"我又不在学校，问他们呗\"、\"这得问他\"、\"我不清楚\"），照样要放进 respond 的 message；不想出声就直接 suspend。只写正文、一次工具都不调，整轮会被 runtime 判 no_tool_call 丢弃，聊天里一个字也看不到。]"#;
+///
+/// Turn-450 lesson (same failure class as the qq fix): the note used to open
+/// with a *taxonomy* of prose — one class per clause — and only add "以上只是
+/// 例子，不是清单" at the very end. A model that produced a flavour the list
+/// did not name (here a one-line riff on someone's story:
+/// "开车一回头人没了，这画面太熟了") read the enumeration as an exhaustive
+/// checklist, concluded its line was not speech, and stopped with bare body
+/// text; the runtime dropped the turn as `no_tool_call`. Enumerating classes is
+/// whack-a-mole — every new phrasing is a new miss — so the single decision
+/// rule must come FIRST ("are you going to write any characters at all?") and
+/// the examples must be explicitly subordinate to it: a listing that can be
+/// extended without weakening the rule. Keep the note on one line, and keep it
+/// out of `display` (it is per-turn context, not history).
+///
+/// Turn-444 lesson (same fix as the qq channel): the failure is a STOPPING
+/// failure, not a gap in the taxonomy. The live line was the one-liner
+/// "开包先吃包，这优先度排得明明白白", written as bare body text before any
+/// tool call. Six earlier fixes each added one more prose class, and the next
+/// unlisted flavour still died — because the sentence is drafted as assistant
+/// prose first, that draft reads like a finished turn, and the model stops
+/// before ever emitting a call. So the contract has to constrain the
+/// GENERATION ORDER: the first character of that sentence already belongs in
+/// the respond `message`, never in a scratch draft outside the tool call. The
+/// no-drafting clause therefore sits right after the respond/suspend rule and
+/// before the enumeration.
+const TURN_CONTRACT_NOTE: &str = r#"[turn contract: 收尾只有两种：respond 或 suspend，没有第三种。判据只有一条：这一轮你打算写出任何一个字吗？写了，那几个字就是给这个会话说的话，必须放进 respond 的 message（照抄 {"action":"respond","message":"<回复正文>"}）；真的不想出声就直接 {"action":"suspend"}，而且 suspend 不带正文。别先打草稿：决定要说那句话时，就直接把它写进 respond 的 message 里——不要在工具调用外面先把这句话写一遍，也不要把话拆成"正文+respond"两段；在正文里写下第一个字，这一轮在你看来就结束了，运行时看到的却是一个字都没发出去的整轮。带着没送出去的正文收尾，整轮会被 runtime 判 no_tool_call 丢弃，聊天里一个字也看不到——只写正文、一次工具都不调就是这种。下面是例子，不是清单（枚举永远追不上花样，判据只认上面那一条）：只接一句、只吐一个槽、只回一个"嗯"或一个表情、接梗（接别人的梗）、把对方那句复述一遍再补一句画面感的玩笑（"开车一回头人没了，这画面太熟了"）、把问题推回给对方（"我又不在学校，问他们呗"、"这得问他"、"我不清楚"）、被说复读时的回嘴、自嘲、吐槽这段聊天本身、解释自己为什么没说话——每一种都算发言，都要放进 respond 的 message；想主动多发一条也可以自己调 feishu_send。收尾前先低头看一眼自己这一轮末尾：有没有 respond 或 suspend？没有，这一轮已经丢了（聊天里一个字都看不到），把那句想说的话原样搬进 respond 的 message 再交一次。]"#;
 
 /// Build the runtime routing envelope for a message.
 fn build_envelope(msg: &IncomingMessage) -> String {
@@ -3791,6 +3816,151 @@ mod tests {
             // The note is per-turn context and must never ride in display.
             let display = env["display"].as_str().unwrap();
             assert!(!display.contains("问他们"), "display: {display}");
+            assert!(!display.contains("turn contract"), "display: {display}");
+        }
+    }
+
+    // 枚举永远追不上模型的花样：自嘲、吐槽这段聊天本身、被说"你复读我"时的
+    // 回嘴、解释自己为什么没说话……这些正文如果被当成"不必调工具"的话，整轮
+    // 就又被判 no_tool_call 丢掉。note 必须写明"以上只是例子，不是清单"的兜底
+    // 规则，并给出一句收尾前的机械自检。
+    #[test]
+    fn turn_contract_note_has_a_catch_all_rule() {
+        let cases = [
+            display_msg("group", false, None),
+            display_msg("p2p", false, None),
+            display_msg("group", true, None),
+            display_msg("p2p", true, Some("小明")),
+        ];
+        for im in cases {
+            let env = envelope_of(&im);
+            let notes = env["notes"]
+                .as_str()
+                .unwrap_or_else(|| panic!("{} envelope must carry notes", im.chat_type));
+            // The catch-all must supersede the enumeration.
+            for needle in ["不是清单", "任何一个字", "复读", "有没有 respond 或 suspend"] {
+                assert!(
+                    notes.contains(needle),
+                    "notes must state the catch-all {needle:?}, got: {notes}"
+                );
+            }
+            // Nothing that was already there may be dropped.
+            for needle in ["只接一句", "收尾只有两种", "no_tool_call"] {
+                assert!(
+                    notes.contains(needle),
+                    "the catch-all must not drop {needle:?}, got: {notes}"
+                );
+            }
+            // One line only — a per-turn hint must stay short.
+            assert!(!notes.contains('\n'), "notes must stay one line: {notes}");
+            // Still per-turn context only: never part of the history text.
+            let display = env["display"].as_str().unwrap();
+            for needle in ["不是清单", "复读", "turn contract"] {
+                assert!(
+                    !display.contains(needle),
+                    "display must not carry {needle:?}: {display}"
+                );
+            }
+        }
+    }
+
+    // 444 轮的真实教训：模型接了一句吐槽（"开包先吃包，这优先度排得明明白白"）
+    // 当正文就停手，整轮被 runtime 判 no_tool_call 丢掉。这不是"又漏了一个
+    // 正文品类"，而是停手：句子先在工具调用外面被当成助手正文打了草稿，草稿
+    // 读起来像一个说完的回合，模型于是在发出任何工具调用之前就停了。契约必须
+    // 约束生成顺序（那句话第一个字就要写进 respond 的 message），而不是继续
+    // 加品类。
+    #[test]
+    fn turn_contract_note_forbids_drafting_prose_before_the_call() {
+        let cases = [
+            display_msg("group", false, None),
+            display_msg("p2p", false, None),
+            display_msg("group", true, None),
+            display_msg("p2p", true, Some("小明")),
+        ];
+        for im in cases {
+            let env = envelope_of(&im);
+            let notes = env["notes"]
+                .as_str()
+                .unwrap_or_else(|| panic!("{} envelope must carry notes", im.chat_type));
+            // The stopping failure must be named: no drafting the line outside
+            // the tool call, write the first character into respond instead.
+            for needle in ["草稿", "不要在工具调用外面", "respond", "suspend"] {
+                assert!(
+                    notes.contains(needle),
+                    "notes must forbid drafting prose before the call ({needle:?}), got: {notes}"
+                );
+            }
+            // Generation order, not taxonomy: the no-drafting rule has to be
+            // read before the enumeration of example classes.
+            let order_rule = notes
+                .find("草稿")
+                .unwrap_or_else(|| panic!("notes must state the no-drafting rule: {notes}"));
+            let example = notes
+                .find("只接一句")
+                .unwrap_or_else(|| panic!("notes must keep the one-line example: {notes}"));
+            assert!(
+                order_rule < example,
+                "the generation-order rule must precede the enumeration, got: {notes}"
+            );
+            // One line only — a per-turn hint must stay short.
+            assert!(!notes.contains('\n'), "notes must stay one line: {notes}");
+            assert!(!notes.contains('\r'), "notes must stay one line: {notes}");
+            // Still per-turn context only: never part of the history text.
+            let display = env["display"].as_str().unwrap();
+            for needle in ["草稿", "turn contract"] {
+                assert!(
+                    !display.contains(needle),
+                    "display must not carry {needle:?}: {display}"
+                );
+            }
+        }
+    }
+
+    // 450 轮的真实教训：有人讲了一段开车回头的故事，模型接了一句画面感的玩笑
+    // （"开车一回头人没了，这画面太熟了"）当正文就停手，整轮被 runtime 判
+    // no_tool_call 丢掉。枚举是打地鼠——模型每换一个说法就漏一次——所以判据
+    // 必须排在例子前面，例子本身也要包含"接梗"这一类。
+    #[test]
+    fn turn_contract_note_covers_riffing_replies() {
+        let cases = [
+            display_msg("group", false, None),
+            display_msg("p2p", false, None),
+            display_msg("group", true, None),
+            display_msg("p2p", true, Some("小明")),
+        ];
+        for im in cases {
+            let env = envelope_of(&im);
+            let notes = env["notes"]
+                .as_str()
+                .unwrap_or_else(|| panic!("{} envelope must carry notes", im.chat_type));
+            // The live line and its class must both be named, so a riffing reply
+            // is recognisably speech and not "just a comment".
+            for needle in ["这画面太熟了", "接梗", "respond", "suspend", "no_tool_call"] {
+                assert!(
+                    notes.contains(needle),
+                    "notes must cover riffing replies ({needle:?}), got: {notes}"
+                );
+            }
+            // The decision rule must come first: the model's first read has to
+            // be "any characters written means respond", not a list of
+            // examples it may decide it does not belong to.
+            let rule = notes
+                .find("任何一个字")
+                .unwrap_or_else(|| panic!("notes must state the decision rule: {notes}"));
+            let example = notes
+                .find("只接一句")
+                .unwrap_or_else(|| panic!("notes must keep the one-line example: {notes}"));
+            assert!(
+                rule < example,
+                "the decision rule must precede the enumeration, got: {notes}"
+            );
+            // One line only — a per-turn hint must stay short.
+            assert!(!notes.contains('\n'), "notes must stay one line: {notes}");
+            assert!(!notes.contains('\r'), "notes must stay one line: {notes}");
+            // Still per-turn context only: never part of the history text.
+            let display = env["display"].as_str().unwrap();
+            assert!(!display.contains("这画面太熟了"), "display: {display}");
             assert!(!display.contains("turn contract"), "display: {display}");
         }
     }

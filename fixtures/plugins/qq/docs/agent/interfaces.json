@@ -1213,6 +1213,202 @@
       "agent_accessible": true
     },
     {
+      "id": "qq_get_msg",
+      "summary": "读取一条消息的完整消息体（OneBot v11 get_msg）——就是引用段里那条原消息。入站事件里的引用只有 `[reply to msg_id=<id>]`，把那个 id 传进来，就能拿到被引用那条消息的正文与**图片 URL**（`images`，kernel 会下载并内联成多模态，所以被引用的图片看得见）。入参 `message_id` 字符串与数字都接受，消息头里的 `msg=<id>` 整串也认；出参 `data:{message_id, text, images}`。消息不存在 / 上游 `retcode` 非 0 / 传输失败 → `ok=false`，`error` 里是上游原文（`OneBot API error (retcode=…): <wording>` 或 `HTTP POST <url>: …`），照实告诉调用方读不到，不要当成本地异常。",
+      "input_schema": {
+        "type": "object",
+        "required": [
+          "node_id",
+          "message_id"
+        ],
+        "properties": {
+          "node_id": {
+            "type": "string",
+            "const": "qq_get_msg"
+          },
+          "message_id": {
+            "type": [
+              "string",
+              "number"
+            ],
+            "description": "要反查的消息 id：`[reply to msg_id=<id>]` 里的 id、消息头的 msg=<id>，或 qq_send / qq_get_sent 给出的 message_id"
+          },
+          "payload": {
+            "type": "object",
+            "properties": {
+              "onebot_url": {
+                "type": "string",
+                "description": "Optional OneBot HTTP API URL override (defaults to STATE / runtime config)"
+              },
+              "access_token": {
+                "type": "string",
+                "description": "Optional OneBot access token override (defaults to STATE / runtime config)"
+              }
+            }
+          }
+        }
+      },
+      "output_schema": {
+        "type": "object",
+        "properties": {
+          "ok": {
+            "type": "boolean",
+            "description": "true = 读到了这条消息；false = 读不到（见 error）"
+          },
+          "message": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "读的是哪一条 / 哪一条没读到"
+          },
+          "data": {
+            "type": "object",
+            "properties": {
+              "message_id": {
+                "type": [
+                  "string",
+                  "integer"
+                ],
+                "description": "反查的消息 id（上游回报时以上游为准）"
+              },
+              "text": {
+                "type": "string",
+                "description": "渲染后的正文：图片是 `[image: <url>]`，引用段是 `[reply to msg_id=<id>]`"
+              },
+              "images": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "正文里所有图片 URL（含被引用消息自带的图），kernel 据此下载并内联"
+              }
+            }
+          },
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "上游原文：消息不存在 / retcode 非 0 / HTTP 或超时"
+          }
+        }
+      },
+      "side_effects": [
+        "calls OneBot get_msg API",
+        "text uses the same renderer as inbound messages; images reuse collect_image_urls"
+      ],
+      "failure_modes": [
+        "no OneBot URL configured",
+        "message_id is required for qq_get_msg",
+        "OneBot API error (retcode=<n>): message not found",
+        "HTTP POST <url>: timeout"
+      ],
+      "node_type": "router",
+      "agent_accessible": true
+    },
+    {
+      "id": "qq_fetch_image_url",
+      "summary": "QQ 图片链接只能拿到 URL 时先落盘再看：把消息里的裸图片链接（形如 https://multimedia.nt.qq.com.cn/download?appid=…&rkey=…）下载到 data/media/<sha256>.<ext>，返回 {ok, path, sha256, bytes, mime, error}，随后用 view_image 看 path。只收 *.qq.com / *.qq.com.cn / *.qpic.cn，其余 error 以 outside 开头；20s 超时、超 12MB 直接拒；同一份字节只存一份（重复调用复用同一路径）；401/403 返回 rkey expired or forbidden，请对方重发。",
+      "input_schema": {
+        "type": "object",
+        "required": [
+          "node_id",
+          "url"
+        ],
+        "properties": {
+          "node_id": {
+            "type": "string",
+            "const": "qq_fetch_image_url"
+          },
+          "url": {
+            "type": "string",
+            "description": "裸图片链接（消息里的 [image: <url>] / qq_get_msg 的 images[]）；只接受 *.qq.com / *.qpic.cn"
+          },
+          "data_dir": {
+            "type": "string",
+            "description": "Optional data directory override (cache lands in <data_dir>/media)"
+          }
+        }
+      },
+      "output_schema": {
+        "type": "object",
+        "properties": {
+          "ok": {
+            "type": "boolean",
+            "description": "true = 图片已在本机缓存里"
+          },
+          "message": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "data": {
+            "type": "object",
+            "properties": {
+              "url": {
+                "type": "string"
+              },
+              "path": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "落盘后的本地路径（data/media/<sha256>.<ext>）；view_image 用这个"
+              },
+              "sha256": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "内容的 sha256（文件名就是它）"
+              },
+              "bytes": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "description": "字节数"
+              },
+              "mime": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "按文件头嗅出来的类型，如 image/png"
+              },
+              "error": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            }
+          },
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "side_effects": [
+        "downloads the URL and stores it under data/media/<sha256>.<ext>",
+        "only QQ image hosts: *.qq.com / *.qq.com.cn / *.qpic.cn (everything else: error starts with 'outside')",
+        "20s timeout, 12MB cap, 401/403 => 'rkey expired or forbidden'"
+      ],
+      "failure_modes": [
+        "outside: host '<host>' is not a QQ image host (*.qq.com / *.qpic.cn)",
+        "HTTP 401 for <url>: rkey expired or forbidden",
+        "image too large: <n> bytes (max 12582912 bytes)",
+        "url is required for qq_fetch_image_url"
+      ],
+      "node_type": "router",
+      "agent_accessible": true
+    },
+    {
       "id": "qq_system_notify",
       "summary": "Kernel notification handler — receives system messages and forwards to configured test groups. Groups whose reply policy is disabled or that are currently muted are refused; the response lists `sent` and `refused` groups.",
       "input_schema": {

@@ -38,16 +38,26 @@ use std::net::TcpListener;
 ///
 /// `Default` is the production policy: probe every five seconds, wait two
 /// seconds after a restart before judging it (a just-spawned listener is not
-/// instantly observable in every plugin), and after three failed restarts stop
-/// hammering the plugin and retry only every five minutes.
+/// instantly observable in every plugin), and after three failed restarts back
+/// off to a slow-but-endless retry: five minutes, ten, twenty, then every
+/// thirty minutes forever.
+///
+/// `failing` is a *slow retry state*, not a terminal one. The 2026-12-02
+/// incident is the reason: after three failed restarts the old policy only
+/// reported `Failing` and never invoked the node again, so a transient failure
+/// became a twenty-hour outage (the retries stopped eighteen hours before
+/// anyone noticed) that only a human restart could end.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ServiceSupervisorConfig {
     /// Delay between probe rounds.
     pub check_interval_ms: u64,
     /// How long a just-restarted service is given before it is judged again.
     pub restart_grace_ms: u64,
-    /// Probe cadence once a service is marked failing.
+    /// First backoff once a service is marked failing; doubles per retry.
     pub failing_retry_ms: u64,
+    /// Upper bound of the failing backoff. A failing service retries forever at
+    /// this cadence instead of being abandoned.
+    pub max_failing_retry_ms: u64,
     /// Failed restarts in a row before the service is marked failing.
     pub max_consecutive_failures: u32,
 }
@@ -58,6 +68,7 @@ impl Default for ServiceSupervisorConfig {
             check_interval_ms: 5_000,
             restart_grace_ms: 2_000,
             failing_retry_ms: 300_000,
+            max_failing_retry_ms: 1_800_000,
             max_consecutive_failures: 3,
         }
     }
@@ -161,11 +172,14 @@ pub fn probe_service(entry: &ServiceEntry, live_threads: Option<u64>) -> Service
 /// What the supervisor should do after observing a service.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ServiceAction {
-    /// Nothing to do this round (healthy, or waiting out a grace period).
+    /// Nothing to do this round (healthy, or waiting out a grace/backoff).
     Idle,
-    /// The service is unhealthy and within its restart budget: re-invoke it.
+    /// The service is unhealthy and due: re-invoke it. This covers both the
+    /// first three hot retries and every slow retry after the service has been
+    /// marked failing.
     Restart,
-    /// Restart budget exhausted; report failing and back off.
+    /// Restart budget just ran out; report failing and start the slow-retry
+    /// cadence. The next due probe returns `Restart`, never `Failing` again.
     Failing,
 }
 
@@ -187,9 +201,12 @@ pub struct ServiceRecord {
     pub last_restart_ms: Option<u128>,
     /// Most recent failure reason (kept after recovery as history).
     pub last_error: Option<String>,
-    /// True once `max_consecutive_failures` restarts failed: no more hot
-    /// retries, only a probe every `failing_retry_ms`.
+    /// True once `max_consecutive_failures` restarts failed: hot retries stop,
+    /// but the service is *not* abandoned — it is retried every
+    /// `failing_backoff_ms`, doubling up to `max_failing_retry_ms`.
     pub failing: bool,
+    /// Backoff that the next failing retry waits. Doubles per retry, capped.
+    pub failing_backoff_ms: u64,
     /// Earliest time the next probe may act.
     pub next_check_ms: u128,
 }
@@ -205,6 +222,7 @@ impl ServiceRecord {
             last_restart_ms: None,
             last_error: None,
             failing: false,
+            failing_backoff_ms: 0,
             next_check_ms: now_ms,
         }
     }
@@ -214,7 +232,8 @@ impl ServiceRecord {
     /// The grace period is enforced through `next_check_ms`: after a restart
     /// the record is not due again until the service has had a chance to come
     /// up, so one dead service cannot burn its whole restart budget in three
-    /// consecutive ticks.
+    /// consecutive ticks. Once failing, the same clock enforces the (much
+    /// longer) retry backoff; `record_restart` re-arms it after every attempt.
     pub fn observe(
         &mut self,
         observation: ServiceObservation,
@@ -229,17 +248,24 @@ impl ServiceRecord {
                 self.last_healthy_ms = Some(now_ms);
                 self.consecutive_failures = 0;
                 self.failing = false;
+                self.failing_backoff_ms = 0;
                 self.next_check_ms = now_ms + u128::from(config.check_interval_ms);
                 ServiceAction::Idle
             }
             ServiceObservation::Unhealthy(reason) => {
                 if self.failing {
+                    // Not terminal: every due probe is one more restart
+                    // attempt. `record_restart` schedules the next backoff, and
+                    // the pre-arm here keeps the five-minute floor even if the
+                    // record disappears before the outcome is recorded.
+                    self.consecutive_failures = self.consecutive_failures.saturating_add(1);
                     self.last_error = Some(reason);
-                    self.next_check_ms = now_ms + u128::from(config.failing_retry_ms);
-                    return ServiceAction::Failing;
+                    self.next_check_ms = now_ms + u128::from(self.failing_backoff_ms);
+                    return ServiceAction::Restart;
                 }
                 if self.consecutive_failures >= config.max_consecutive_failures {
                     self.failing = true;
+                    self.failing_backoff_ms = config.failing_retry_ms;
                     self.last_error = Some(format!(
                         "failing after {} restart attempts: {reason}",
                         self.consecutive_failures
@@ -257,6 +283,10 @@ impl ServiceRecord {
 
     /// Record the outcome of the re-invocation the previous `observe` asked
     /// for. A failed restart still consumes one attempt.
+    ///
+    /// While failing, the next attempt is scheduled with the doubled backoff
+    /// (capped by `max_failing_retry_ms` and floored by `failing_retry_ms`), so
+    /// a permanent outage is retried forever instead of being reported forever.
     pub fn record_restart(
         &mut self,
         outcome: Result<(), String>,
@@ -268,7 +298,17 @@ impl ServiceRecord {
         if let Err(error) = outcome {
             self.last_error = Some(format!("restart failed: {error}"));
         }
-        self.next_check_ms = now_ms + u128::from(config.restart_grace_ms);
+        if self.failing {
+            let backoff = self
+                .failing_backoff_ms
+                .saturating_mul(2)
+                .min(config.max_failing_retry_ms)
+                .max(config.failing_retry_ms);
+            self.failing_backoff_ms = backoff;
+            self.next_check_ms = now_ms + u128::from(backoff);
+        } else {
+            self.next_check_ms = now_ms + u128::from(config.restart_grace_ms);
+        }
     }
 }
 
@@ -324,6 +364,7 @@ mod tests {
             check_interval_ms: 100,
             restart_grace_ms: 50,
             failing_retry_ms: 500,
+            max_failing_retry_ms: 3_000,
             max_consecutive_failures: 3,
         }
     }
@@ -349,9 +390,10 @@ mod tests {
                 config.check_interval_ms,
                 config.restart_grace_ms,
                 config.failing_retry_ms,
+                config.max_failing_retry_ms,
                 config.max_consecutive_failures,
             ),
-            (5_000, 2_000, 300_000, 3)
+            (5_000, 2_000, 300_000, 1_800_000, 3)
         );
     }
 
@@ -435,6 +477,7 @@ mod tests {
         let mut record = ServiceRecord::new(entry(None), 0);
         record.consecutive_failures = 2;
         record.failing = true;
+        record.failing_backoff_ms = 3_000;
         record.next_check_ms = 10;
         assert_eq!(
             record.observe(ServiceObservation::Healthy, 100, config()),
@@ -443,6 +486,7 @@ mod tests {
         assert_eq!(record.last_healthy_ms, Some(100));
         assert_eq!(record.consecutive_failures, 0);
         assert!(!record.failing);
+        assert_eq!(record.failing_backoff_ms, 0, "backoff resets on recovery");
         assert_eq!(record.next_check_ms, 200);
     }
 
@@ -484,7 +528,8 @@ mod tests {
             assert_eq!(record.last_restart_ms, Some(now));
         }
 
-        // The fourth unhealthy observation exhausts the budget: no restart.
+        // The fourth unhealthy observation exhausts the hot budget: the
+        // service is marked failing and the slow-retry cadence starts.
         record.next_check_ms = 150;
         assert_eq!(
             record.observe(
@@ -497,6 +542,7 @@ mod tests {
         assert!(record.failing);
         assert_eq!(record.consecutive_failures, 3);
         assert_eq!(record.next_check_ms, 150 + 500);
+        assert_eq!(record.failing_backoff_ms, 500);
         assert!(
             record
                 .last_error
@@ -506,19 +552,92 @@ mod tests {
             record.last_error
         );
 
-        // Failing services are still probed, but only report and back off.
-        record.next_check_ms = 650;
+        // Failing is a *slow retry* state, never a terminal one: the probe is
+        // idle until the five-minute (here: 500 ms) backoff has elapsed...
+        assert_eq!(
+            record.observe(
+                ServiceObservation::Unhealthy("still gone".to_string()),
+                649,
+                config
+            ),
+            ServiceAction::Idle,
+            "the backoff must be waited out"
+        );
+        // ...and then it is one more restart attempt, not another report.
         assert_eq!(
             record.observe(
                 ServiceObservation::Unhealthy("still gone".to_string()),
                 650,
                 config
             ),
-            ServiceAction::Failing
+            ServiceAction::Restart,
+            "a due failing service must be retried, not merely reported"
         );
-        assert_eq!(record.restarts, 3, "no further hot retries");
-        assert_eq!(record.next_check_ms, 650 + 500);
-        assert_eq!(record.last_error.as_deref(), Some("still gone"));
+        assert_eq!(record.consecutive_failures, 4);
+        record.record_restart(Ok(()), 650, config);
+        assert_eq!(record.restarts, 4);
+        assert_eq!(record.failing_backoff_ms, 1_000);
+
+        // Exponential backoff, capped: 1s, 2s, then 3s forever (the production
+        // cap is 30 minutes). Every due probe keeps retrying.
+        for (now, expected_backoff) in [(1_650u128, 2_000u64), (3_650, 3_000), (6_650, 3_000)] {
+            assert!(
+                record.next_check_ms <= now,
+                "backoff at {now} must have elapsed: {}",
+                record.next_check_ms
+            );
+            assert_eq!(
+                record.observe(
+                    ServiceObservation::Unhealthy("still gone".to_string()),
+                    now,
+                    config
+                ),
+                ServiceAction::Restart
+            );
+            record.record_restart(Ok(()), now, config);
+            assert_eq!(record.failing_backoff_ms, expected_backoff);
+            assert_eq!(record.next_check_ms, now + u128::from(expected_backoff));
+        }
+        assert_eq!(record.restarts, 7, "failing services are retried forever");
+        assert!(record.failing, "still failing until a probe says healthy");
+        assert_eq!(
+            record.last_error.as_deref(),
+            Some("still gone"),
+            "the latest probe reason is kept for diagnostics"
+        );
+    }
+
+    #[test]
+    fn failed_restart_while_failing_keeps_the_capped_backoff() {
+        let mut record = ServiceRecord::new(entry(None), 0);
+        record.failing = true;
+        record.consecutive_failures = 3;
+        record.failing_backoff_ms = 3_000;
+        record.next_check_ms = 0;
+        assert_eq!(
+            record.observe(
+                ServiceObservation::Unhealthy("gone".to_string()),
+                10,
+                config()
+            ),
+            ServiceAction::Restart
+        );
+        record.record_restart(Err("cannot bind".to_string()), 10, config());
+        assert_eq!(record.restarts, 1);
+        assert_eq!(
+            record.last_error.as_deref(),
+            Some("restart failed: cannot bind")
+        );
+        assert_eq!(record.failing_backoff_ms, 3_000, "cap holds");
+        assert_eq!(record.next_check_ms, 10 + 3_000);
+        // The floor also holds: a config whose cap is below the base cannot
+        // collapse the retry interval.
+        let small_cap = ServiceSupervisorConfig {
+            max_failing_retry_ms: 100,
+            ..config()
+        };
+        record.record_restart(Ok(()), 0, small_cap);
+        assert_eq!(record.failing_backoff_ms, 500);
     }
 
     #[test]

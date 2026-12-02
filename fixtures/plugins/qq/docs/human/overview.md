@@ -123,6 +123,33 @@ Send a message to a QQ group or private chat.
 
 不经过回复策略闸门：撤回是自己的清理动作，不是在本群发言。
 
+### `qq_get_msg`
+按 `message_id` 反查一条消息的完整消息体（OneBot v11 `get_msg`）——**引用段（reply）
+里那条原消息**的正文与图片。
+
+```json
+{ "node_id": "qq_get_msg", "message_id": 4242 }
+```
+
+为什么要有它：入站消息里的引用只渲染成 `[reply to msg_id=<id>]`，被引用那条消息说了
+什么、图是什么，模型一律看不到，只能猜；而被引用的往往正是“这张图是啥”。
+
+`message_id` 必填，**字符串和数字都接受**，消息头里的 `msg=<id>` 整串也认（与
+`qq_recall` 共用同一套归一化）。
+
+- 成功 → `{ok: true, message: "message 4242: 12 chars, 1 image(s)",
+  data: {message_id, text, images}}`。`text` 用与入站消息**同一套**渲染器（
+  `extract_message_info`）：图片是 `[image: <url>]`、引用段是 `[reply to msg_id=<id>]`；
+  `images` 复用 `collect_image_urls`，就是正文里那些 URL——kernel 据此下载并内联成
+  多模态 content part，所以**被引用的图片也看得见**。
+- 失败 → `{ok: false, message: "failed to read message 4242", data: {message_id: 4242},
+  error: "<上游原文>"}`。三种都走这一条：消息已不存在 / 被撤回、上游 `retcode` 非 0
+  （有些后端 `status: ok` 但 `retcode` 非 0）、传输失败或超时。`error` 里是上游原话
+  （`OneBot API error (retcode=…): <wording>` 或 `HTTP POST <url>: …`），调用方据此
+  判断是放弃还是换个 id——失败仍然是**回答**，不是本地 `Err`。
+
+只读操作：不经过回复策略闸门，也不发任何消息。
+
 ## LunaBot 消息中转
 
 LunaBot 作为 OneBot 消息的主处理器，CordisClaw 作为 fallback：
@@ -187,6 +214,30 @@ when the member list carries no owner it falls back to `get_group_info_ex`
 节点正文按 `content` → `message` → `raw_message` 顺序取第一个非空结果。NapCat 经常把正文放在
 `message`（段数组）或 `raw_message`（CQ 码字符串）里，只读 `content` 会让每条都变成
 `昵称: ` 后面一片空。字符串正文直接 trim 后返回。
+
+### `qq_fetch_image_url`
+把入站消息里的**裸图片链接**落盘成本地文件，好让随后的 `view_image` 有东西可看。
+
+```json
+{ "node_id": "qq_fetch_image_url", "url": "https://multimedia.nt.qq.com.cn/download?appid=1407&fileid=abc&rkey=xyz" }
+```
+
+用途：QQ 图片只能拿到 URL 时（被引用消息的 `[image: <url>]`、`qq_get_msg` 的
+`data.images`、旧消息里的裸链接），先落盘再看——kernel 只把**本轮**内联的图变成多模态
+content part，这一轮过去，那条 URL 再也换不回一张能看的图。
+
+- 出参：`{ok, path, sha256, bytes, mime, error}`；`path` 是 `data/media/<sha256>.<ext>`，
+  `mime` 按文件头嗅探（png/jpeg/gif/webp/bmp，认不出是 `application/octet-stream` → `.bin`）。
+- 内容寻址：先算 sha256。同一份字节只会存在一个文件（文件名就是 sha256），二次调用
+  复用同一路径；写入走「临时文件 + rename」，半截文件不会被当成已缓存复用。
+- 只接受 http/https 的 QQ 图床：`*.qq.com`、`*.qq.com.cn`（`multimedia.nt.qq.com.cn`）、
+  `*.qpic.cn`（`gchat.qpic.cn` / `c2cpicdw.qpic.cn`）。其它域名一律拒绝，`error` 以
+  `outside:` 开头——这个节点不能变成任意 SSRF 出口。
+- 20 秒超时；超过 12MB 直接拒绝（先看 `Content-Length`，再按上限截断读）。
+- 401/403 = `rkey expired or forbidden`（QQ 图床链接带时效）：重试同一个链接没有意义，
+  请对方重发；404 与其它状态码各有自己的文案。
+- 下载失败（域名不对 / 链接过期 / 图太大 / 传输错误）都是 **`ok:false` + `error`**，不是
+  本地异常：调用方要的是事实，好决定是放弃还是请人重发。
 
 ### `qq_get_reply_policy` / `qq_set_reply_policy`
 Read/persist the **reply gate** used for every inbound message. The policy lives
@@ -313,6 +364,56 @@ notes 的最后一段，且契约里没有 `[`。
 也不会补发，整轮照样按 `no_tool_call` 丢弃。失败样例的原句就是
 `我也想知道，扔俩字就没下文了`。所以契约现在把这一类单独点名：反应也是发言，
 照样要放进 `qq_send` 的 message；不想出声就直接 suspend。
+
+最要紧的一课是**枚举本身**失灵（线上第 450 轮）：模型对一句故事回了一句接梗
+`开车一回头人没了，这画面太熟了`，写成裸正文交上去，整轮被判 `no_tool_call` 丢掉。
+它不属于旁白、推脱、附和任何一类的**原句**——它是新的味道：接别人的梗、把对方那句
+复述一遍再补一句画面感的玩笑。而契约以前是**按类枚举**的（每一类都写"这一类也算发言"，
+只有末尾一句"以上只是例子，不是清单"），模型读到的其实是"单子上的才要放进 message"。
+每补一类都是打地鼠：下一轮总有一种新的味道落在单子外面。
+
+所以契约的**顺序现在反过来**：先给唯一判据（收尾只有两种：`qq_send` 或 `suspend`；
+判据只有一条——这一轮你打算写出任何一个字吗？写了，那几个字就是给这个群说的话，必须
+放进 `qq_send` 的 message；真的不想出声就直接调 `suspend`，而且 `suspend` 不带正文），
+再列例子，并且明说例子服从判据、不是清单。`turn_contract_note_covers_riffing_replies`
+断言的就是这件事：判据（"任何一个字"）必须排在第一个枚举例子（"只接一句"）**之前**，
+否则整段又退化成一张可以漏项的清单。
+
+接着第 450 轮之后，线上第 444 轮又露了一次同样的底：模型回了一句
+`开包先吃包，这优先度排得明明白白`，然后把这一轮当成结束了，`qq_send` 一次都没调。
+这一句落在判据里毫无争议（它当然算发言），所以**问题不在分类，在停下来**：模型先把
+这句话当作助手正文写出来，写完之后那个草稿自己读起来就像一句已经交出去的话，于是它
+停在那里。判据和枚举都是在正文写完之后才会被想起来的——任何「哪一类算发言」的清单都
+管不到已经写完的那句草稿，这就是按类枚举永远在打地鼠的原因。
+
+所以契约除了「什么算发言」还得多约束一件**生成顺序**：决定要说那句话时，那句话直接
+写进 `message`，不要在工具调用外面先把这句话写一遍，也不要拆成"正文 + 调用"两段。
+正文里写下第一个字，这一轮在模型看来就结束了，运行时看到的却是一个字都没发出去的
+整轮（`no_tool_call`）。这条规则写在判据块里、并且排在第一个枚举例子（"只接一句"）
+**之前**，否则它读起来就是又一类可以漏掉的例子；
+`turn_contract_note_forbids_drafting_prose_before_the_call` 断言的就是位置（草稿规则
+先于枚举）、内容（草稿 / 不要在工具调用外面 / 两个收尾节点）和形状（仍是一行、仍不
+进 history）。
+
+第 154 轮又把这条打回原形：群里正在兴奋，模型回了一句
+`开了开了，看看这波能打成啥样`，写成裸正文，然后这一轮就结束了——`qq_send` 一次都
+没调，runtime 判 `no_tool_call` 丢掉。上面所有条款都在管**收尾**（“收尾只有两种”、
+“收尾前先低头看一眼末尾有没有 qq_send 或 suspend”、“别先打草稿”），可这一句写在
+**回合开头**：写完它，这一轮在模型看来就已经完事了，根本走不到收尾那一步——管收尾
+的规则再多，也管不到一个还没走到收尾就结束的回合。唯一判据（“这一轮你打算写出任何
+一个字吗”）同样够不着：判据要求模型先把自己要做的事分类一次，而一声起哄不是“我决定
+对群里说句话”的结果，它就是条件反射，没有分类的那一步，也就没有判据可落。所以问题
+不在“哪一类味道漏了”，再补第七类反应只会漏掉下一类反应。
+
+结构上的改法是把规则从收尾挪到**生成时刻**：这一轮的**第一个输出必须是工具调用**，
+不是正文。想说话就直接调 `qq_send`（那句话只出现在 `message` 里），不想出声就直接调
+`suspend`；跟着群里喊一声、捧个场、起哄（“开了开了”这种）也算发言，也只能出现在
+`message` 里；正文里没有任何一格是留给 bot 的字的。于是裸正文回合从结构上就不存在
+了——开头压根没有放正文的槽位。这条头锚规则排在草稿规则之后、第一个枚举例子
+（“只接一句”）之前，仍在同一个 `[turn contract: …]` 字符串里（一行、不含 `[`、仍是
+notes 最后一段、不进 display）；`reply_policy_tests::turn_contract_note_anchors_the_head_of_the_turn`
+断言的就是位置（先于枚举）、内容（“第一个输出必须是工具调用” / 起哄 / 开了开了）、
+形状（仍是一条 note、一行、尾巴没有 `[`）和隔离（不进 display）。
 
 ## 沉默不是默认
 

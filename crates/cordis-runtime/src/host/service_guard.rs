@@ -59,9 +59,14 @@ impl RuntimeHost {
     ///
     /// Public so tests and embeddings can drive it deterministically; the
     /// production loop calls exactly this with [`ServiceSupervisorConfig::default`].
+    ///
+    /// A service that has been marked failing is still restarted whenever its
+    /// backoff elapses. That retry is logged with a distinct line
+    /// (`retrying after failing (attempt N)`) so an operator can tell the
+    /// endless slow-retry cadence apart from the first three hot attempts.
     pub fn supervise_services_once(&self, config: ServiceSupervisorConfig) {
         let now = now_ms();
-        let mut restarts: Vec<ServiceEntry> = Vec::new();
+        let mut restarts: Vec<(ServiceEntry, bool, u32)> = Vec::new();
         {
             let mut records = self
                 .service_records
@@ -70,12 +75,25 @@ impl RuntimeHost {
             for record in records.iter_mut() {
                 let live = live_service_threads(&record.entry.plugin_path);
                 let observation = probe_service(&record.entry, live);
+                // Capture the state *before* `observe`: it is what tells a
+                // slow failing retry apart from a hot attempt at log time.
+                let was_failing = record.failing;
                 if record.observe(observation, now, config) == ServiceAction::Restart {
-                    restarts.push(record.entry.clone());
+                    restarts.push((
+                        record.entry.clone(),
+                        was_failing,
+                        record.consecutive_failures,
+                    ));
                 }
             }
         }
-        for entry in restarts {
+        for (entry, was_failing, attempt) in restarts {
+            if was_failing {
+                eprintln!(
+                    "service {} retrying after failing (attempt {attempt})",
+                    entry.fqn
+                );
+            }
             let response = self.invoke(&entry.plugin_path, &entry.node_id, entry.payload.clone());
             let outcome = restart_outcome(response);
             let restarted_at = now_ms();
@@ -91,10 +109,12 @@ impl RuntimeHost {
                 .iter_mut()
                 .find(|record| record.entry.fqn == entry.fqn);
             let _ = record.map(|record| {
-                eprintln!(
-                    "service {} unhealthy -> restarting (attempt {})",
-                    record.entry.fqn, record.consecutive_failures
-                );
+                if !was_failing {
+                    eprintln!(
+                        "service {} unhealthy -> restarting (attempt {})",
+                        record.entry.fqn, record.consecutive_failures
+                    );
+                }
                 if let Err(error) = &outcome {
                     eprintln!("service {} restart failed: {error}", record.entry.fqn);
                 }

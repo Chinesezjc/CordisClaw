@@ -19,6 +19,15 @@
 //! （行分隔 JSON，首帧 `{"key":...}` 握手）。**纯旁路**：连不上、写失败或
 //! 整个忽略都不影响结果——补全始终完整地由本次调用的返回值给出。
 //!
+//! # 纯正文 agent 轮的恢复
+//!
+//! agent 循环要求每轮以工具调用收尾；模型只回一段正文时，kernel 会按
+//! `no_tool_call` 整轮丢弃。草稿句子写在任何工具调用之前，事后的
+//! `[turn contract: …]` 提醒劝不动它——但草稿在 `send_chat_request` 里还完整
+//! 握着。所以这里**只多问一次**：把草稿作为 assistant 消息、外加一条说明作为
+//! user 消息附到本次请求的私有副本上重发。门控靠 agent 标记（声明了收尾工具
+//! `suspend` 或历史里有 turn contract 提醒），普通补全的正文就是答案，不动。
+//!
 //! 不用 dlsym 回调的原因：`dlsym(RTLD_DEFAULT)` 在测试二进制与 macOS 下拿不到
 //! 宿主符号（SDK 自己的测试已记录），且其 C 签名无法区分并发会话。
 //!
@@ -48,6 +57,15 @@ use std::time::{Duration, Instant};
 
 /// 单次补全的最大尝试次数（沿用拆分前 kernel 侧常量）。
 const AGENT_REQUEST_MAX_ATTEMPTS: usize = 3;
+
+/// 纯正文的 agent 轮被恢复时追加的最后一条 user 消息。
+///
+/// 草稿句子是在任何工具调用**之前**写下的，[turn contract: …] 那种事后提醒
+/// 劝不动它；只有把草稿原样摊回对话里、再问一次才可能换来工具调用。
+const TEXT_ONLY_TURN_NOTE: &str = "你上面的那段正文没有任何工具调用。运行时会把它丢掉：\
+整轮作废，房间里什么都看不到。如果那段话就是你要发出去的内容，请把它原样放进发送工具\
+的 message 参数并立刻调用（例如 qq_send / feishu_send；飞书也可以用 respond）。\
+如果你确实不想说话，就调用收尾工具 suspend，不要再写正文。";
 /// 两次尝试之间的固定退避。
 const AGENT_REQUEST_RETRY_BACKOFF_MS: u64 = 500;
 
@@ -330,6 +348,9 @@ fn send_chat_request(
     ));
 
     let mut images_shrunk = false;
+    // 一次 `llm_complete` 最多恢复一次纯正文 agent 轮：重试循环本身已经给了
+    // 余量（`AGENT_REQUEST_MAX_ATTEMPTS`），再套一层只会把死轮拖成几分钟。
+    let mut text_only_recovery_done = false;
     for attempt in 1..=AGENT_REQUEST_MAX_ATTEMPTS {
         let attempt_started = Instant::now();
         let mut http_request = client
@@ -518,6 +539,25 @@ fn send_chat_request(
                 streamed.raw_preview.len(),
                 streamed.raw_preview
             );
+        }
+
+        // 纯正文的 agent 轮在 kernel 那边是死轮：`no_tool_call` 会把整轮丢掉，
+        // 房间里一句话都看不到。草稿此刻还在手上，所以把它摊回对话、带着明确
+        // 指示再问一次。门控靠 agent 标记（收尾工具 / turn contract），普通补全
+        // 不受影响。
+        //
+        // 已知代价：被弃用的草稿可能已经流到 `sink` 了，恢复这一轮会让 runtime
+        // 显示里出现重复的一行——救回整轮比日志里少一行更重要。
+        if !text_only_recovery_done
+            && attempt < AGENT_REQUEST_MAX_ATTEMPTS
+            && is_recoverable_text_only_turn(&request_body, &streamed.message)
+        {
+            let draft = streamed.message.content.clone().unwrap_or_default();
+            if append_text_only_recovery(&mut request_body, &draft) {
+                text_only_recovery_done = true;
+                eprintln!("[llm_openai] text-only agent turn ({} chars) carried no tool call; recovering once with the draft attached — attempt={attempt}/{AGENT_REQUEST_MAX_ATTEMPTS} {}", draft.chars().count(), request_summary);
+                continue;
+            }
         }
 
         return Ok((
@@ -1040,6 +1080,104 @@ fn merge_stream_field(target: &mut String, delta: &str, append: bool) {
 }
 
 // ---------------------------------------------------------------------------
+// 纯正文 agent 轮的恢复判定
+// ---------------------------------------------------------------------------
+
+/// 工具名是不是「收尾工具」：`suspend` 本身，或带命名空间的
+/// `<prefix>::suspend` / `<prefix>__suspend`。
+fn is_end_tool_name(name: &str) -> bool {
+    let trimmed = name.trim();
+    if trimmed == "suspend" {
+        return true;
+    }
+    if let Some((_, tail)) = trimmed.rsplit_once("::") {
+        return tail.trim() == "suspend";
+    }
+    match trimmed.rsplit_once("__") {
+        Some((prefix, tail)) => !prefix.is_empty() && tail == "suspend",
+        None => false,
+    }
+}
+
+/// 请求体是否声明了收尾工具——这是「agent 轮」最硬的标记。
+fn declares_end_tool(body: &Value) -> bool {
+    let Some(tools) = body.get("tools").and_then(Value::as_array) else {
+        return false;
+    };
+    tools.iter().any(|tool| {
+        tool.pointer("/function/name")
+            .and_then(Value::as_str)
+            .map(is_end_tool_name)
+            .unwrap_or(false)
+    })
+}
+
+/// 一条消息的 content 是否提到 `turn contract`（字符串，或多模态 parts 里的
+/// `text`）。
+fn content_mentions_turn_contract(content: Option<&Value>) -> bool {
+    match content {
+        Some(Value::String(text)) => text.contains("turn contract"),
+        Some(Value::Array(parts)) => parts
+            .iter()
+            .filter_map(|part| part.get("text").and_then(Value::as_str))
+            .any(|text| text.contains("turn contract")),
+        _ => false,
+    }
+}
+
+/// 历史里是否带着 kernel 每轮追加的 `[turn contract: …]` 提醒。
+fn mentions_turn_contract(body: &Value) -> bool {
+    body.get("messages")
+        .and_then(Value::as_array)
+        .map(|messages| {
+            messages
+                .iter()
+                .any(|message| content_mentions_turn_contract(message.get("content")))
+        })
+        .unwrap_or(false)
+}
+
+/// 这次回复该不该被当成「纯正文的 agent 轮」恢复一次。
+///
+/// 只有带工具、且明显是 agent 轮（声明了收尾工具，或历史里有 turn contract
+/// 提醒）、且正文非空却没有工具调用时才算。普通补全的正文本身就是答案，绝不
+/// 多问一次。
+fn is_recoverable_text_only_turn(body: &Value, message: &LlmMessage) -> bool {
+    let has_tools = body
+        .get("tools")
+        .and_then(Value::as_array)
+        .map(|tools| !tools.is_empty())
+        .unwrap_or(false);
+    if !has_tools {
+        return false;
+    }
+    if !(declares_end_tool(body) || mentions_turn_contract(body)) {
+        return false;
+    }
+    if !message.tool_calls.is_empty() {
+        return false;
+    }
+    message
+        .content
+        .as_deref()
+        .map(|content| !content.trim().is_empty())
+        .unwrap_or(false)
+}
+
+/// 把被丢弃的草稿 + 恢复提示追加到本次请求的私有副本上。
+///
+/// 返回是否追加成功（`messages` 缺失或不是数组就失败）。只动这次调用自己的
+/// `request_body`，调用方的历史永远不被改写。
+fn append_text_only_recovery(body: &mut Value, draft: &str) -> bool {
+    let Some(messages) = body.get_mut("messages").and_then(Value::as_array_mut) else {
+        return false;
+    };
+    messages.push(json!({ "role": "assistant", "content": draft }));
+    messages.push(json!({ "role": "user", "content": TEXT_ONLY_TURN_NOTE }));
+    true
+}
+
+// ---------------------------------------------------------------------------
 // 节点分派
 // ---------------------------------------------------------------------------
 
@@ -1377,6 +1515,136 @@ mod tests {
         assert!(!is_body_size_rejection(400, "bad api key"));
         assert!(!is_body_size_rejection(429, "rate limited"));
         assert!(!is_body_size_rejection(500, "upstream"));
+    }
+
+    #[test]
+    fn end_tool_names_accept_the_namespaced_spellings() {
+        assert!(is_end_tool_name("suspend"));
+        assert!(is_end_tool_name("  suspend \n"));
+        assert!(is_end_tool_name("qq::suspend"));
+        assert!(is_end_tool_name("feishu__suspend"));
+        assert!(!is_end_tool_name("suspend_now"));
+        assert!(!is_end_tool_name("__suspend"));
+        assert!(!is_end_tool_name("qq_send"));
+        assert!(!is_end_tool_name(""));
+    }
+
+    #[test]
+    fn declares_end_tool_reads_function_names_only() {
+        let body = json!({
+            "tools": [
+                { "type": "function", "function": { "name": "qq_send" } },
+                { "type": "function", "function": { "name": "qq::suspend" } },
+            ],
+        });
+        assert!(declares_end_tool(&body));
+        assert!(!declares_end_tool(&json!({
+            "tools": [{ "type": "function", "function": { "name": "qq_send" } }],
+        })));
+        assert!(!declares_end_tool(&json!({ "tools": "suspend" })));
+        assert!(!declares_end_tool(&json!({})));
+    }
+
+    #[test]
+    fn mentions_turn_contract_handles_text_and_multimodal_parts() {
+        let plain = json!({
+            "messages": [
+                { "role": "system", "content": "sys" },
+                { "role": "user", "content": "[turn contract: 收尾只有两种…]" },
+            ],
+        });
+        assert!(mentions_turn_contract(&plain));
+        let parts = json!({
+            "messages": [{
+                "role": "user",
+                "content": [
+                    { "type": "text", "text": "hi" },
+                    { "type": "text", "text": "[turn contract: x]" },
+                ],
+            }],
+        });
+        assert!(mentions_turn_contract(&parts));
+        assert!(!mentions_turn_contract(&json!({
+            "messages": [{ "role": "user", "content": "hi" }],
+        })));
+        assert!(!mentions_turn_contract(&json!({ "messages": 7 })));
+        assert!(!mentions_turn_contract(&json!({})));
+    }
+
+    #[test]
+    fn a_text_only_turn_is_recoverable_only_with_agent_markers() {
+        let text_only = LlmMessage {
+            content: Some("学我说话呢".to_string()),
+            reasoning_content: None,
+            tool_calls: Vec::new(),
+        };
+        let agent_body = json!({
+            "messages": [{ "role": "user", "content": "[turn contract: x]" }],
+            "tools": [{ "type": "function", "function": { "name": "qq_send" } }],
+        });
+        assert!(is_recoverable_text_only_turn(&agent_body, &text_only));
+        // 没有 agent 标记：普通补全的正文就是答案。
+        assert!(!is_recoverable_text_only_turn(
+            &json!({
+                "messages": [{ "role": "user", "content": "hi" }],
+                "tools": [{ "type": "function", "function": { "name": "qq_send" } }],
+            }),
+            &text_only,
+        ));
+        // 没有工具。
+        assert!(!is_recoverable_text_only_turn(&json!({ "messages": [] }), &text_only));
+        // 已经有工具调用。
+        let with_call = LlmMessage {
+            content: text_only.content.clone(),
+            reasoning_content: None,
+            tool_calls: vec![LlmToolCall {
+                id: "call-1".to_string(),
+                call_type: "function".to_string(),
+                function: LlmToolFunction {
+                    name: "qq_send".to_string(),
+                    arguments: "{}".to_string(),
+                },
+            }],
+        };
+        assert!(!is_recoverable_text_only_turn(&agent_body, &with_call));
+        // 正文是空白。
+        let blank = LlmMessage {
+            content: Some("   ".to_string()),
+            reasoning_content: None,
+            tool_calls: Vec::new(),
+        };
+        assert!(!is_recoverable_text_only_turn(&agent_body, &blank));
+        let none = LlmMessage {
+            content: None,
+            reasoning_content: None,
+            tool_calls: Vec::new(),
+        };
+        assert!(!is_recoverable_text_only_turn(&agent_body, &none));
+    }
+
+    #[test]
+    fn append_text_only_recovery_attaches_the_draft_and_the_note() {
+        let mut body = json!({
+            "messages": [{ "role": "user", "content": "hi" }],
+        });
+        assert!(append_text_only_recovery(&mut body, "学我说话呢"));
+        let messages = body["messages"].as_array().expect("messages");
+        assert_eq!(messages.len(), 3);
+        assert_eq!(
+            messages[1],
+            json!({ "role": "assistant", "content": "学我说话呢" })
+        );
+        assert_eq!(messages[2]["role"], json!("user"));
+        assert!(TEXT_ONLY_TURN_NOTE.contains("没有任何工具调用"));
+        assert!(messages[2]["content"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("suspend"));
+        // messages 缺失或不是数组时不编造历史。
+        let mut broken = json!({ "messages": 7 });
+        assert!(!append_text_only_recovery(&mut broken, "x"));
+        let mut missing = json!({});
+        assert!(!append_text_only_recovery(&mut missing, "x"));
     }
 
     /// 网关 413 时把内联图片预算减半、重试一次，而不是整轮失败进 pending。

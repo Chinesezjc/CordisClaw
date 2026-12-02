@@ -13,11 +13,19 @@
 //!                          (加群申请 / 邀请入群)
 //! - `qq_get_sent`      — read back what the bot itself sent to a group
 //!                        (`data/qq_sent/<group>.jsonl`, written by `qq_send`)
+//! - `qq_get_msg`       — read one message in full by id (the original behind a
+//!                        reply segment): its text and its image URLs
+//! - `qq_fetch_image_url` — download a bare QQ image link into the local
+//!                        content-addressed cache (`data/media/<sha256>.<ext>`)
+//!                        so `view_image` can look at it afterwards
 //!
 //! 存图：群消息里的图片除了交给 kernel 内联，还会同步落盘到
 //! `data/media/<群号>/`（`spawn_media_archive`）。不想要就写
 //! `data/qq_media_archive.json`：`{"enabled": false}`，只想存部分群就写
 //! `{"groups": ["<群号>"]}`。
+
+/// SHA-256, used by the content-addressed image cache (`qq_fetch_image_url`).
+mod sha256;
 
 use cordis_plugin_sdk::service_threads::{ServiceThreads, ThreadTicket};
 use cordis_plugin_sdk::{
@@ -1138,6 +1146,16 @@ fn run_event_loop(listener: std::net::TcpListener, generation: u64) {
     // Non-blocking accept + 500 ms sleeps: the loop checks the shutdown flags
     // every tick, so `join` does not have to wait out a blocking `accept()`.
     let _ = listener.set_nonblocking(true);
+    // Print after the listener is already bound, before the first accept. This
+    // line is the tool that tells "bound and serving" apart from "handler
+    // returned ok without a listener" in a post-mortem: the 2026-12-02 outage
+    // had neither this line nor a listener. The generation makes a stale loop
+    // that is being retired visible too.
+    let port = listener
+        .local_addr()
+        .map(|addr| addr.port())
+        .unwrap_or_default();
+    eprintln!("[qq] HTTP server listening on port {port} (generation {generation})");
     loop {
         // Stop on the plugin's own flag, on the runtime's unload signal
         // (`ServiceThreads::join_all`), or when a replacement generation was
@@ -1165,6 +1183,7 @@ fn run_event_loop(listener: std::net::TcpListener, generation: u64) {
             }
         }
     }
+    eprintln!("[qq] HTTP server shutting down (generation {generation})");
 }
 
 // P1-40 had removed the WebSocket reverse-connection code as unwired dead
@@ -1618,13 +1637,50 @@ fn extract_i64(val: &Value) -> Option<i64> {
 // New node handlers
 // ---------------------------------------------------------------------------
 
+/// 剥掉渲染后的 @ 提及：`@[id=3832224285,name=环]` 整段删掉；没有闭合的 `]`
+/// 就把后面全吞掉（坏数据只留一个残片，绝不能当成一句话）。
+fn strip_mention_tokens(text: &str) -> String {
+    const MARKER: &str = "@[id=";
+    let mut rest = text;
+    let mut out = String::new();
+    while let Some(start) = rest.find(MARKER) {
+        out.push_str(&rest[..start]);
+        let Some(end) = rest[start..].find(']') else {
+            // 没闭合的提及：剩下的都算提及的一部分，吞掉。
+            return out;
+        };
+        rest = &rest[start + end + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// 一个字符算不算"没说出话"：空白、ASCII 标点，或中文标点/符号。
+/// 剥掉 @ 之后只剩这些，就说明这条消息只是一个戳，不是一句话。
+fn is_filler(ch: char) -> bool {
+    ch.is_whitespace()
+        || ch.is_ascii_punctuation()
+        || "，。、；：？！…～“”‘’（）【】「」《》·—".contains(ch)
+}
+
+/// 这条消息里有没有真正说出来的字？只有 @ 与标点/空白的消息没有。
+fn carries_no_words(text: &str) -> bool {
+    strip_mention_tokens(text).chars().all(is_filler)
+}
+
 /// `/`-prefixed commands ARE forwarded (N批): the runtime's command
 /// router executes them without the LLM (usable during model outages).
 fn should_process(text: &str) -> bool {
     if text.starts_with('/') {
         return text.len() > 1;
     }
-    text.len() > 2
+    // 线上第 19 轮（agent-session-1793381492493-1）：有人整条消息只发了一个 @，
+    // 渲染出来是 `@[id=3832224285,name=环]`（约 25 字节），而 `text.len() > 2`
+    // 量的是**渲染后的字节数**、不是"有没有说出字"，于是这条一个字的正文都没有的
+    // 空消息骗过了长度闸门、开了一轮。模型没有可答的东西，就把那句空话当旁白写成
+    // 裸正文（"就一个@，啥也没说"）收尾，`qq_send` 一次都没调，整轮被判 no_tool_call
+    // 丢掉。@ 不是说话：先剥掉提及、看还剩不剩字，长度闸门只留作短噪声过滤。
+    !carries_no_words(text) && text.len() > 2
 }
 
 /// The reply-policy switch that applies to this message.
@@ -2193,6 +2249,296 @@ fn media_archive_download(url: &str, path: &std::path::Path) -> Result<(), Strin
     std::fs::write(path, &body).map_err(|e| format!("write {}: {e}", path.display()))
 }
 
+// ── 裸图片链接落盘（qq_fetch_image_url）───────────────────────────────────
+//
+// 群里的图片有时只能拿到一个 URL 当文本（被引用消息的 `[image: <url>]`、
+// `qq_get_msg` 的 `data.images`、老消息里的裸链接）：kernel 只把**本轮**内联的图
+// 变成多模态 content part，等这一轮过去，那条 URL 再也换不回一张能看的图。
+// `qq_fetch_image_url` 把这种 URL 按内容寻址落盘到 `data/media/<sha256>.<ext>`，
+// 随后用 `view_image` 看那个本地文件即可。
+//
+// 四条硬约束：
+//   1. 只下载 QQ 图床（`*.qq.com` / `*.qpic.cn`），其它域名一律拒绝，`error` 里
+//      写明 `outside`——这个节点不能变成任意 SSRF 出口；
+//   2. 20s 超时、12MB 上限（超限直接拒绝，比把磁盘写满好）；
+//   3. 同一份字节只落一个文件：先算 sha256，文件已存在就直接复用；
+//   4. 401/403 = rkey 过期（QQ 图床链接带时效），`error` 里直说
+//      `rkey expired or forbidden`，让模型知道要请人重发而不是重试。
+
+/// 单张图的下载超时。
+const IMAGE_FETCH_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// 单张图的上限：12 MiB。
+const IMAGE_FETCH_MAX_BYTES: usize = 12 * 1024 * 1024;
+
+/// 落盘缓存目录：`<data_dir>/media`（与存图同一个目录，但文件名是内容寻址的）。
+fn image_cache_dir(data_dir: Option<&str>) -> std::path::PathBuf {
+    data_path(data_dir, "media")
+}
+
+/// 测试缝：本地 stub 用 `127.0.0.1` / `localhost`，生产绝不该走这条路。
+static IMAGE_FETCH_ALLOW_LOOPBACK: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// 测试用：允许 / 禁止回环地址当图床（生产默认不允许，别的域名一律 `outside`）。
+#[doc(hidden)]
+pub fn __test_allow_loopback_image_urls(allow: bool) {
+    IMAGE_FETCH_ALLOW_LOOPBACK.store(allow, Ordering::SeqCst);
+}
+
+fn image_host_is_loopback(host: &str) -> bool {
+    matches!(host, "localhost" | "127.0.0.1" | "::1")
+}
+
+/// 这个 host 允不允许下载：QQ 图床，外加测试模式下的回环地址。
+fn image_url_host_allowed(host: &str) -> bool {
+    let host = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if host.is_empty() {
+        return false;
+    }
+    if (cfg!(test) || IMAGE_FETCH_ALLOW_LOOPBACK.load(Ordering::SeqCst)) && image_host_is_loopback(&host)
+    {
+        return true;
+    }
+    // `multimedia.nt.qq.com.cn` 是 `nt.qq.com.cn` 下的，不属于 `.qq.com`；两个
+    // 后缀都要认（还有 `gchat.qpic.cn` / `c2cpicdw.qpic.cn` 走的 `.qpic.cn`）。
+    ["qq.com", "qq.com.cn", "qpic.cn"]
+        .iter()
+        .any(|domain| host == *domain || host.ends_with(&format!(".{domain}")))
+}
+
+/// 把 `http(s)://host[:port]/...` 拆成 `(scheme, host, port)`。只做域名闸门要用的
+/// 那点解析；ureq 拿的仍是原始 URL。
+fn split_http_url(url: &str) -> Result<(String, String, String), String> {
+    let url = url.trim();
+    let (scheme, rest) = url
+        .split_once("://")
+        .ok_or_else(|| format!("not an absolute URL: {url}"))?;
+    let scheme = scheme.to_ascii_lowercase();
+    if scheme != "http" && scheme != "https" {
+        return Err(format!("unsupported URL scheme '{scheme}' (only http/https)"));
+    }
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    if authority.is_empty() {
+        return Err(format!("URL has no host: {url}"));
+    }
+    // 去掉 `user:pass@` 这段，只留 host[:port]。
+    let host_port = authority
+        .rsplit_once('@')
+        .map(|(_, host)| host)
+        .unwrap_or(authority);
+    let (host, port) = match host_port.strip_prefix('[') {
+        // `[::1]:8080`
+        Some(inner) => {
+            let (addr, tail) = inner
+                .split_once(']')
+                .ok_or_else(|| format!("bad IPv6 authority: {host_port}"))?;
+            let port = tail.strip_prefix(':').unwrap_or("");
+            (addr.to_string(), port.to_string())
+        }
+        None => match host_port.rsplit_once(':') {
+            Some((host, port)) => (host.to_string(), port.to_string()),
+            None => (host_port.to_string(), String::new()),
+        },
+    };
+    if !port.chars().all(|c| c.is_ascii_digit()) {
+        return Err(format!("bad port in URL: {url}"));
+    }
+    Ok((scheme, host, port))
+}
+
+/// 域名闸门。任何不在白名单里的 URL 都在这里被拒，错误以 `outside` 打头。
+fn image_url_check(url: &str) -> Result<(), String> {
+    let (_scheme, host, _port) =
+        split_http_url(url).map_err(|error| format!("outside: {error}"))?;
+    if !image_url_host_allowed(&host) {
+        return Err(format!(
+            "outside: host '{host}' is not a QQ image host \
+             (*.qq.com / *.qq.com.cn / *.qpic.cn); refusing to download {url}"
+        ));
+    }
+    Ok(())
+}
+
+/// 按文件头嗅类型（QQ 图床的 URL 后缀不可信）。
+fn sniff_image_mime(bytes: &[u8]) -> &'static str {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        "image/png"
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        "image/jpeg"
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        "image/gif"
+    } else if bytes.len() >= 12 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP" {
+        "image/webp"
+    } else if bytes.starts_with(b"BM") {
+        "image/bmp"
+    } else {
+        "application/octet-stream"
+    }
+}
+
+fn image_mime_ext(mime: &str) -> &'static str {
+    match mime {
+        "image/png" => "png",
+        "image/jpeg" => "jpg",
+        "image/gif" => "gif",
+        "image/webp" => "webp",
+        "image/bmp" => "bmp",
+        _ => "bin",
+    }
+}
+
+fn image_too_large(bytes: u64) -> String {
+    format!(
+        "image too large: {bytes} bytes (max {IMAGE_FETCH_MAX_BYTES} bytes)"
+    )
+}
+
+/// 一个 HTTP 状态码 → 一句模型能照着行动的话。401/403 就是 rkey 过期：
+/// 重试同一个链接没有意义，要请人重发。
+fn image_status_error(url: &str, status: u16) -> String {
+    match status {
+        401 | 403 => format!(
+            "HTTP {status} for {url}: rkey expired or forbidden — the QQ image link went stale; \
+             ask the sender to resend the picture"
+        ),
+        404 => format!("HTTP 404 for {url}: image not found (the link expired)"),
+        other => format!("HTTP {other} for {url}: download failed"),
+    }
+}
+
+/// ureq 的失败 → [`image_status_error`] 或一句传输错误。
+fn image_download_error(url: &str, err: ureq::Error) -> String {
+    match &err {
+        ureq::Error::Status(status, _) => image_status_error(url, *status),
+        ureq::Error::Transport(_) => format!("transport error for {url}: {err}"),
+    }
+}
+
+/// 下载一次：20s 超时 + 12MB 上限（先看 `Content-Length`，再按上限截断读）。
+fn image_fetch_bytes(url: &str) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    let response = ureq::get(url)
+        .timeout(IMAGE_FETCH_TIMEOUT)
+        .call()
+        .map_err(|err| image_download_error(url, err))?;
+    if let Some(declared) = response
+        .header("Content-Length")
+        .and_then(|value| value.trim().parse::<u64>().ok())
+    {
+        if declared > IMAGE_FETCH_MAX_BYTES as u64 {
+            return Err(image_too_large(declared));
+        }
+    }
+    let mut body = Vec::new();
+    response
+        .into_reader()
+        .take(IMAGE_FETCH_MAX_BYTES as u64 + 1)
+        .read_to_end(&mut body)
+        .map_err(|e| format!("read body from {url}: {e}"))?;
+    if body.len() > IMAGE_FETCH_MAX_BYTES {
+        return Err(image_too_large(body.len() as u64));
+    }
+    if body.is_empty() {
+        return Err(format!("empty body from {url}"));
+    }
+    Ok(body)
+}
+
+/// 下载 + 内容寻址落盘，返回 `(path, sha256, bytes_len, mime)`。
+///
+/// 同一份字节已经落过盘就直接复用那条路径：sha256 相同就是同一张图，重写只会
+/// 制造一次无谓的磁盘写（并发下载同一张图时还会互相截断）。
+fn image_fetch_and_store(
+    url: &str,
+    dir: &std::path::Path,
+) -> Result<(std::path::PathBuf, String, usize, &'static str), String> {
+    let bytes = image_fetch_bytes(url)?;
+    let sha256 = crate::sha256::hex_digest(&bytes);
+    let mime = sniff_image_mime(&bytes);
+    let path = dir.join(format!("{sha256}.{}", image_mime_ext(mime)));
+    let already_there = std::fs::metadata(&path)
+        .map(|meta| meta.len() as usize == bytes.len())
+        .unwrap_or(false);
+    if already_there {
+        return Ok((path, sha256, bytes.len(), mime));
+    }
+    std::fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
+    // 先写临时文件再 rename：半截文件不能被下一次调用当成"已存在"复用。
+    let temp = dir.join(format!(".{sha256}.{}.tmp", std::process::id()));
+    std::fs::write(&temp, &bytes).map_err(|e| format!("write {}: {e}", temp.display()))?;
+    if let Err(e) = std::fs::rename(&temp, &path) {
+        let _ = std::fs::remove_file(&temp);
+        return Err(format!("store {}: {e}", path.display()));
+    }
+    Ok((path, sha256, bytes.len(), mime))
+}
+
+/// 失败形态：`ok:false` + `error`（下载失败是**回答**，不是本地 `Err`——模型要
+/// 知道是域名不对、链接过期还是图太大，而不是只剩一句插件异常）。
+fn image_fetch_failure(url: &str, error: String) -> NodeResponse {
+    NodeResponse {
+        ok: false,
+        node_id: "qq_fetch_image_url".to_string(),
+        messages: None,
+        message: Some(if url.is_empty() {
+            "no image URL given".to_string()
+        } else {
+            format!("failed to cache image {url}")
+        }),
+        data: Some(json!({
+            "url": url,
+            "path": Value::Null,
+            "sha256": Value::Null,
+            "bytes": Value::Null,
+            "mime": Value::Null,
+            "error": error,
+        })),
+        error: Some(error),
+    }
+}
+
+/// `qq_fetch_image_url` — 把入站消息里的裸图片链接落盘成 `data/media/<sha256>.<ext>`。
+///
+/// 用途：QQ 图片只能拿到 URL 时，先落盘，再用 `view_image` 看。
+fn handle_qq_fetch_image_url(req: &NodeRequest) -> Result<NodeResponse, String> {
+    let payload = req.payload.as_ref();
+    let url = node_str_arg(payload, req.url.as_deref(), "url")
+        .map(|url| url.trim().to_string())
+        .filter(|url| !url.is_empty());
+    let Some(url) = url else {
+        return Ok(image_fetch_failure(
+            "",
+            "url is required for qq_fetch_image_url (the bare image link from an inbound message)"
+                .to_string(),
+        ));
+    };
+    let data_dir = node_str_arg(payload, req.data_dir.as_deref(), "data_dir");
+    let dir = image_cache_dir(data_dir.as_deref());
+    match image_url_check(&url).and_then(|()| image_fetch_and_store(&url, &dir)) {
+        Ok((path, sha256, bytes, mime)) => {
+            let path_text = path.display().to_string();
+            Ok(NodeResponse {
+                ok: true,
+                node_id: "qq_fetch_image_url".to_string(),
+                messages: None,
+                message: Some(format!("image cached at {path_text}")),
+                data: Some(json!({
+                    "url": url,
+                    "path": path_text,
+                    "sha256": sha256,
+                    "bytes": bytes,
+                    "mime": mime,
+                    "error": Value::Null,
+                })),
+                error: None,
+            })
+        }
+        Err(error) => Ok(image_fetch_failure(&url, error)),
+    }
+}
+
 // ── 出站记录（qq_sent）──────────────────────────────────────────────────
 //
 // 入站消息有 envelope 交给模型，出站消息却只活在 QQ 客户端里：换一轮会话，
@@ -2470,8 +2816,61 @@ fn build_envelope(msg: &IncomingMessage) -> String {
     // 占位符。占位符的代价是模型照着抄去调 `qq_send`，换回
     // `expected 'group:<id>' or 'private:<id>'`，一次失败的发送白烧一轮；而发
     // 不出去正是把它推回裸正文、整轮被判 `no_tool_call` 的那条路。
+    //
+    // 第 450 轮的教训（这个坑的形状）：契约以前是**按类枚举**的——旁白一类、
+    // 推脱一类、附和一类、事实题一类，每一类都写"这一类的字也算发言"，只有末尾
+    // 一句"以上只是例子，不是清单"。模型读到的是"这张单子上的才要放进
+    // message"：它对一句故事回了一句接梗（"开车一回头人没了，这画面太熟了"），
+    // 发现它既不是旁白的原句也不是附和的例子，就写下裸正文收尾，整轮被判
+    // no_tool_call 丢掉。每补一类都是在打地鼠——下一轮总有新的味道落在单子外面。
+    //
+    // 所以顺序反过来：先给**唯一判据**（这一轮你打算写出任何一个字吗？写了就
+    // 必须放进 qq_send 的 message；真的不想出声就直接调 suspend，suspend 不带
+    // 正文），再列例子，并且明说例子服从判据、不是清单。枚举永远不可能穷尽，
+    // 判据一句话就够。
+    //
+    // 第 444 轮的教训（不是第七类，而是**停下来的问题**）：模型回了一句吐槽
+    // "开包先吃包，这优先度排得明明白白"，然后这一轮就结束了——`qq_send` 一次
+    // 都没调，runtime 判 no_tool_call 丢掉。这句话落在判据里毫无争议（它当然
+    // 算发言）；真正出事的是**生成顺序**：模型先把这句话当作助手正文写出来，
+    // 写完之后那个草稿自己读起来就像一句已经交出去的话，于是它停下来。而判据/
+    // 枚举是在正文写完之后才会被想起来的——任何"哪一类算发言"的分类都管不到
+    // 已经写完的那句草稿。所以契约还得多约束**顺序**：决定要说那句话时，那句
+    // 话直接写进 message，不要在工具调用外面先打一遍草稿，也不要拆成"正文 +
+    // 调用"两段。这条规则必须排在第一个枚举例子**之前**，否则它是又一条"例子"。
+    // `turn_contract_note_forbids_drafting_prose_before_the_call` 就是这条约束的
+    // 回归测试：草稿规则在、排在"只接一句"之前、契约仍是一行、仍不进 display。
+    //
+    // 第 154 轮的失败（不是又一种味道，而是**没有结尾可管**）：群里正在兴奋，模型
+    // 回了一句"开了开了，看看这波能打成啥样"，写成裸正文，然后这一轮就结束了——
+    // `qq_send` 一次都没调，runtime 判 no_tool_call 丢掉。上面所有条款都在管**收尾**：
+    // "收尾只有两种"、"收尾前先低头看一眼末尾有没有 qq_send 或 suspend"、"别先打
+    // 草稿"（一条禁止）。可这一句写在**回合开头**：写完它，这一轮在模型看来就已经
+    // 完事了，根本走不到收尾那一步——收尾的规则再多，也管不到一个还没走到收尾就结束
+    // 的回合。判据（"这一轮你打算写出任何一个字吗"）同样够不着它：判据要求模型先把
+    // 自己要做的事分类一次，而一声起哄（"开了开了"）不是"我决定对群里说句话"的结果，
+    // 它就是条件反射——没有分类的那一步，也就没有判据可落。
+    //
+    // 所以这不是第七个味道（再补一类反应，只会漏掉下一类反应），而是把规则从**收尾**
+    // 挪到**生成时刻**：这一轮的第一个输出必须是工具调用，不是正文。想说话就直接调
+    // qq_send（那句话只出现在 message 里），不想出声就直接调 suspend。于是正文里根本
+    // 没有"留给你的字"的那一格——喊一声、捧个场、起哄都只能落在 message 里，裸正文
+    // 回合从结构上就不存在了。这条头锚规则排在草稿规则之后、第一个枚举例子（"只接
+    // 一句"）之前，仍在同一个 [turn contract: …] 字符串里（一行、不含 '['、仍是
+    // notes 最后一段、不进 display）。
+    // `turn_contract_note_anchors_the_head_of_the_turn` 是这条约束的回归测试。
+    //
+    // 第 410 轮（不是第八种味道，而是**判据挂在了意图上**）：模型回了一句「带不动就别带，
+    // 回头他自己开战车还乐呵」，写成裸正文就停了——`qq_send` 一次都没调，整轮被判
+    // no_tool_call 丢掉。这句话在模型那里不是"我要对群里说句话"，而是"我自己心里乐一句、
+    // 吐槽一下"：判据（"这一轮你打算写出任何一个字吗"）要求它先把自己要做的事分类一次，
+    // 而心里的吐槽没有那一步；枚举单子上的每一类也都对不上它。所以判据不能挂在**打算说给
+    // 谁听**（意图，模型自己说了算）上，只能挂在**写出来的字**（可观察的事实）上：只要字落
+    // 了地，它就是给这个群说的话，只能出现在 qq_send 的 message 里。这条规则同样排在第一个
+    // 枚举例子之前，否则它读起来就是又一类可以漏掉的例子。
+    // `turn_contract_note_counts_written_words_not_private_amusement` 是这条约束的回归测试。
     notes.push_str(&format!(
-        " [turn contract: 这一轮必须以工具调用收尾。要说话就把想说的字全部放进 message，照抄这个形状：{{\"node_id\":\"qq_send\",\"target\":\"{reply_target}\",\"message\":\"<你要说的那句话>\"}}；不说话、本群不允许发言或被禁言，就用 {{\"node_id\":\"suspend\"}} 收尾。决定不说话时就直接用 suspend 收尾，不要写旁白交代自己为什么没出声（\"我在\"、\"我插不上嘴\"、\"你们聊你们的\"、\"我只是在旁听\"这类自我状态说明）：旁白同样是正文，运行时一样不会转发，整轮一样按 no_tool_call 丢弃。只接一句、只吐一个槽、只回一个\"嗯\"或一个表情，也一样算发言，必须走 qq_send 的 message。收尾只有两种：qq_send 或 suspend，没有第三种——把问题推回给对方、顺口评一句、声明自己不掺和也一样算发言（“我又不在学校，问他们呗”、“这得问他”、“我不清楚”），照样要放进 qq_send 的 message；不想出声就直接 suspend。还有一类：对别人那条消息本身的反应——附和、共鸣、评价它说得太少（“我也想知道”、“扔俩字就没下文了”、“同问”、“是啊”），看着像“我没在跟谁说话”，其实这句话就是对群里说的，一样算发言，照样要放进 qq_send 的 message；不想出声就直接 suspend。回答一个事实（这条几点发的、现在几点（看 notes 里的 now）、是谁说的、消息 id 是多少），同样是发言，也照样要放进 qq_send 的 message：正文永远不会被转发或补发。只写正文、不带任何工具调用，运行时不会转发也不会替你补发：整轮按 no_tool_call 丢弃，群里一个字也看不到。]"
+        " [turn contract: 收尾只有两种：qq_send 或 suspend，没有第三种。判据只有一条：这一轮你打算写出任何一个字吗？写了，那几个字就是给这个群说的话，必须放进 qq_send 的 message，照抄这个形状：{{\"node_id\":\"qq_send\",\"target\":\"{reply_target}\",\"message\":\"<你要说的那句话>\"}}；真的不想出声就直接调 suspend，而且 suspend 不带正文，就是 {{\"node_id\":\"suspend\"}}。别先打草稿：决定要说那句话时，就直接把它写进 message 里——不要在工具调用外面先把这句话写一遍，也不要把话拆成\"正文+调用\"两段；正文里写下第一个字，这一轮在你看来就结束了，运行时看到的却是一个字都没发出去的整轮。这一轮的第一个输出必须是工具调用，不是正文：想说话就直接调 qq_send（那句话只出现在 message 里），不想出声就直接调 suspend；跟着群里喊一声、捧个场、起哄（“开了开了”这种）也算发言，也只能出现在 message 里；正文里没有任何一格是留给你的字的。判据看的是写出来的字，不是你打算说给谁听：你当自己在心里乐一句、心里吐槽、自言自语（没打算说给谁、写完就完了那种），只要字落了地，就是给这个群说的话，只能出现在 qq_send 的 message 里；心里怎么想不用管，写出来就得走 qq_send。决定不说话时不要写旁白交代自己为什么没出声（\"我在\"、\"我插不上嘴\"、\"你们聊你们的\"、\"我只是在旁听\"这类自我状态说明）：旁白同样是正文，运行时一样不会转发，整轮一样按 no_tool_call 丢弃。下面这些都是上面那条判据的例子，不是清单：只接一句、只吐一个槽、只回一个\"嗯\"或一个表情，算发言，必须走 qq_send 的 message；接梗：接别人的梗、把对方那句复述一遍再补一句画面感的玩笑（\"开车一回头人没了，这画面太熟了\"），算发言，同样要放进 qq_send 的 message；把问题推回给对方、顺口评一句、声明自己不掺和（“我又不在学校，问他们呗”、“这得问他”、“我不清楚”），也一样；对别人那条消息本身的反应——附和、共鸣、评价它说得太少（“我也想知道”、“扔俩字就没下文了”、“同问”、“是啊”），看着像“我没在跟谁说话”，其实这句话就是对群里说的；被说复读时的回嘴（“怎么老复读我，词穷了？”）也是；回答一个事实（这条几点发的、现在几点（看 notes 里的 now）、是谁说的、消息 id 是多少），同样是发言。这些字全部要放进 qq_send 的 message：正文永远不会被转发或补发。真的不想出声只有一种表达：直接调 suspend，而且 suspend 不带正文。只写正文、不带任何工具调用，运行时不会转发也不会替你补发：整轮按 no_tool_call 丢弃，群里一个字也看不到。收尾前先低头看一眼自己这一轮末尾：有没有 qq_send 或 suspend 的调用？没有，这一轮已经丢了（群里一个字都看不到），把那句想说的话原样搬进 qq_send 的 message 再交一次。]"
     ));
     let session_key = format!("qq:{reply_target}");
     // 有展示名就带上（群名片/昵称，已清洗）；没有则保持旧格式。名字插在
@@ -2538,12 +2937,22 @@ fn build_envelope(msg: &IncomingMessage) -> String {
 // MESSAGE_QUEUE and never reach the agent.
 // ═══════════════════════════════════════════════════════════════════════
 fn start_agent_poller() {
-    // Idempotent: only the first caller spawns the poller thread. qq_serve
-    // and qq_ws_serve both call this; a second poller would double-drain
+    // Idempotent: only a *live* poller suppresses a second spawn. qq_serve and
+    // qq_ws_serve both call this; a second live poller would double-drain
     // MESSAGE_QUEUE and double-trigger the agent.
-    if POLLER_STARTED.swap(true, Ordering::SeqCst) {
+    //
+    // `POLLER_STARTED` alone is not proof: a reload stops threads through
+    // `ServiceThreads::join_all`, which does not run the `stop` action, so the
+    // flag stays true while the thread is gone. Trusting it left a restarted
+    // plugin with no pump at all — inbound events queued forever while the
+    // listeners looked healthy. The ticket is the liveness proof.
+    let cell = POLLER_TICKET.get_or_init(|| Mutex::new(None));
+    let mut guard = cell.lock().unwrap_or_else(|poison| poison.into_inner());
+    let alive = guard.as_ref().is_some_and(|ticket| !ticket.is_finished());
+    if alive && POLLER_STARTED.load(Ordering::SeqCst) {
         return;
     }
+    POLLER_STARTED.store(true, Ordering::SeqCst);
     POLLER_SHUTDOWN.store(false, Ordering::SeqCst);
     let ticket = ServiceThreads::spawn("qq.poller", move || {
         // Sliced sleeps so `stop_agent_poller` joins promptly instead of
@@ -2567,9 +2976,7 @@ fn start_agent_poller() {
             }
         }
     });
-    if let Ok(mut guard) = POLLER_TICKET.get_or_init(|| Mutex::new(None)).lock() {
-        *guard = Some(ticket);
-    }
+    *guard = Some(ticket);
 }
 
 /// Sleep `total` in 100 ms slices. Returns `false` when a shutdown was
@@ -2600,12 +3007,16 @@ fn poller_sleep_while(total: Duration, stopped: impl Fn() -> bool) -> bool {
 /// the runtime is about to unload.
 fn stop_agent_poller() {
     POLLER_SHUTDOWN.store(true, Ordering::SeqCst);
-    if let Some(cell) = POLLER_TICKET.get() {
-        if let Ok(mut guard) = cell.lock() {
-            if let Some(ticket) = guard.take() {
-                ticket.join();
-            }
-        }
+    // Take the ticket and release the registry lock *before* joining: the
+    // poller is the thread that runs agent turns, and a turn may itself invoke
+    // `qq_serve` (which calls `start_agent_poller`). Joining under the lock
+    // would deadlock that re-entrant start against the join.
+    let ticket = POLLER_TICKET
+        .get()
+        .and_then(|cell| cell.lock().ok())
+        .and_then(|mut guard| guard.take());
+    if let Some(ticket) = ticket {
+        ticket.join();
     }
     POLLER_SHUTDOWN.store(false, Ordering::SeqCst);
     POLLER_STARTED.store(false, Ordering::SeqCst);
@@ -2730,7 +3141,10 @@ fn handle_qq_serve(req: &NodeRequest) -> Result<NodeResponse, String> {
     // staying true after the accept thread died: every supervisor restart
     // invocation answered "listening" while port 8099 had no socket. If the
     // thread is gone, or the port can be bound again, fall through and start a
-    // fresh accept loop.
+    // fresh accept loop. The port probe is the only proof that a socket still
+    // exists: a kept flag plus a finished-looking ticket cannot tell a live
+    // listener from a closed one, and after a reload the ticket is exactly the
+    // same generation's handle.
     {
         let mut running = SERVER_RUNNING.lock().map_err(|e| format!("lock: {e}"))?;
         let addr = format!("0.0.0.0:{port}");
@@ -3939,8 +4353,8 @@ fn handle_qq_get_sent(req: &NodeRequest) -> Result<NodeResponse, String> {
 // 要的是事实，所以仍回 ok=false + `error` 里带上游原文，模型据此判断是放弃
 // 还是换个 id，而不是像 `Err` 那样只剩一句本地文案。
 
-/// `qq_recall` 的 `message_id` 归一化：数字、数字字符串、以及消息头里整串
-/// 抄过来的 `msg=<id>` 都收敛成裸 id。空白 / 非标量一律当作没给。
+/// `message_id` 归一化（`qq_recall` 与 `qq_get_msg` 共用）：数字、数字字符串、
+/// 以及消息头里整串抄过来的 `msg=<id>` 都收敛成裸 id。空白 / 非标量一律当作没给。
 ///
 /// 取值顺序：`payload.message_id` → `payload.id` → 顶层 `message_id` →
 /// 顶层 `message`（直接 invoke 常常把裸 id 塞在这两处）。
@@ -3967,8 +4381,9 @@ fn recall_message_id(req: &NodeRequest) -> Option<String> {
     (!id.is_empty()).then_some(id)
 }
 
-/// `delete_msg` 的参数形态：能当整数就发整数（go-cqhttp / NapCat 都按 int
-/// 解析），否则原样发字符串（有些后端用字符串 id，硬转会把一个合法 id 弄坏）。
+/// OneBot `message_id` 参数的形态（`delete_msg` / `get_msg` 共用）：能当整数就发
+/// 整数（go-cqhttp / NapCat 都按 int 解析），否则原样发字符串（有些后端用字符串
+/// id，硬转会把一个合法 id 弄坏）。
 fn recall_id_param(id: &str) -> Value {
     match id.parse::<i64>() {
         Ok(number) => json!(number),
@@ -4006,6 +4421,98 @@ fn handle_qq_recall(req: &NodeRequest) -> Result<NodeResponse, String> {
             error: Some(error),
         }),
     }
+}
+
+// ── 反查一条消息（qq_get_msg）────────────────────────────────────────────
+//
+// 入站消息里的引用（reply 段）只渲染成 `[reply to msg_id=<id>]`：被引用的那条
+// 消息说了什么、图是什么，模型一律看不到，只能猜。OneBot v11 的 `get_msg` 就是
+// 按 id 反查原文的接口，这个节点把它变成 `{message_id, text, images}`：
+//   - text 用与入站消息**同一套**渲染（`extract_message_info`），图片在正文里是
+//     `[image: <url>]` 占位符，reply 段保留 `[reply to msg_id=<id>]`；
+//   - images 复用 `collect_image_urls`，交给 kernel 下载 + 内联成多模态。
+//
+// 失败（消息不存在 / retcode 非 0 / 传输失败）**不是**本地 Err：调用方要的是
+// 事实，所以回 ok=false + `error` 里的上游原文——与 `qq_recall` 同一套约定。
+
+/// OneBot `get_msg` 的响应体：有的后端放在 `data` 里，有的平铺在顶层。
+fn get_msg_body(response: &Value) -> &Value {
+    response
+        .get("data")
+        .filter(|data| data.is_object())
+        .unwrap_or(response)
+}
+
+/// `qq_get_msg` 的失败形态：ok=false，`message` 说明读的是哪一条，`data` 是实际
+/// 发出去的参数（便于核对 id），`error` 是上游原文。失败仍然是**回答**。
+fn get_msg_failure(message_id: &str, params: &Value, error: String) -> NodeResponse {
+    NodeResponse {
+        ok: false,
+        node_id: "qq_get_msg".to_string(),
+        messages: None,
+        message: Some(format!("failed to read message {message_id}")),
+        data: Some(params.clone()),
+        error: Some(error),
+    }
+}
+
+/// `qq_get_msg` — 按 message_id 反查一条消息的完整消息体（OneBot v11 get_msg）。
+///
+/// 入参 `{node_id, message_id}`：字符串与数字都接受，消息头里整串 `msg=<id>` 也认。
+/// 出参 `{ok, message, data:{message_id, text, images}, error}`。
+fn handle_qq_get_msg(req: &NodeRequest) -> Result<NodeResponse, String> {
+    let payload = req.payload.as_ref();
+    let message_id = recall_message_id(req).ok_or_else(|| {
+        "message_id is required for qq_get_msg (the `[reply to msg_id=<id>]` of the quoting \
+         message, or any msg=<id> from a message header)"
+            .to_string()
+    })?;
+    let (base_url, token) = resolve_onebot_endpoint(payload)?;
+    let params = json!({ "message_id": recall_id_param(&message_id) });
+    let response = match onebot_call(&base_url, "get_msg", &params, token.as_deref()) {
+        Ok(response) => response,
+        Err(error) => return Ok(get_msg_failure(&message_id, &params, error)),
+    };
+    // `status: ok` 但 `retcode` 非 0 同样是读不到（有些后端就这样报"消息不存在"）。
+    let retcode = response.get("retcode").and_then(Value::as_i64).unwrap_or(0);
+    if retcode != 0 {
+        let wording = response
+            .get("wording")
+            .or_else(|| response.get("message"))
+            .and_then(Value::as_str)
+            .unwrap_or("unknown error");
+        let error = format!("OneBot API error (retcode={retcode}): {wording}");
+        return Ok(get_msg_failure(&message_id, &params, error));
+    }
+
+    let body = get_msg_body(&response);
+    let message = body.get("message").cloned().unwrap_or(Value::Null);
+    let raw_message = body.get("raw_message").and_then(Value::as_str);
+    // 与入站消息同一套渲染：图片留 `[image: <url>]`，引用段留 `[reply to msg_id=…]`。
+    let (text, _quoted) = extract_message_info(&message, raw_message);
+    let text = text.trim().to_string();
+    let images = collect_image_urls(&text);
+    let upstream_id = body
+        .get("message_id")
+        .filter(|value| !value.is_null())
+        .cloned()
+        .unwrap_or_else(|| json!(message_id));
+    let image_count = images.len();
+    Ok(NodeResponse {
+        ok: true,
+        node_id: "qq_get_msg".to_string(),
+        messages: None,
+        message: Some(format!(
+            "message {message_id}: {} chars, {image_count} image(s)",
+            text.chars().count()
+        )),
+        data: Some(json!({
+            "message_id": upstream_id,
+            "text": text,
+            "images": images,
+        })),
+        error: None,
+    })
 }
 
 fn handle_qq_ws_serve(req: &NodeRequest) -> Result<NodeResponse, String> {
@@ -4312,6 +4819,8 @@ fn handle(req: &NodeRequest) -> Result<NodeResponse, String> {
         "qq_get_group_info" => handle_qq_get_group_info(req),
         "qq_get_sent" => handle_qq_get_sent(req),
         "qq_recall" => handle_qq_recall(req),
+        "qq_get_msg" => handle_qq_get_msg(req),
+        "qq_fetch_image_url" => handle_qq_fetch_image_url(req),
         // For qq_entry, delegate to legacy handler.
         "qq_entry" => {
             let legacy = QqRequest {
@@ -4906,6 +5415,89 @@ fn docs_value() -> cordis_plugin_sdk::PluginDocs {
                 ],
             ).with_agent_accessible(),
             node_doc(
+                "qq_get_msg",
+                "读取一条消息的完整消息体（OneBot v11 get_msg）——就是引用段里那条原消息。入站事件里的引用只有 `[reply to msg_id=<id>]`，把那个 id 传进来，就能拿到被引用那条消息的正文与**图片 URL**（`images`，kernel 会下载并内联成多模态，所以被引用的图片看得见）。入参 `message_id` 字符串与数字都接受，消息头里的 `msg=<id>` 整串也认；出参 `data:{message_id, text, images}`。消息不存在 / 上游 `retcode` 非 0 / 传输失败 → `ok=false`，`error` 里是上游原文（`OneBot API error (retcode=…): <wording>` 或 `HTTP POST <url>: …`），照实告诉调用方读不到，不要当成本地异常。",
+                json!({
+                    "type": "object", "required": ["node_id", "message_id"],
+                    "properties": {
+                        "node_id": { "type": "string", "const": "qq_get_msg" },
+                        "message_id": { "type": ["string", "number"], "description": "要反查的消息 id：`[reply to msg_id=<id>]` 里的 id、消息头的 msg=<id>，或 qq_send / qq_get_sent 给出的 message_id" },
+                        "payload": {
+                            "type": "object",
+                            "properties": {
+                                "onebot_url": { "type": "string", "description": "Optional OneBot HTTP API URL override (defaults to STATE / runtime config)" },
+                                "access_token": { "type": "string", "description": "Optional OneBot access token override (defaults to STATE / runtime config)" }
+                            }
+                        }
+                    }
+                }),
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "ok": { "type": "boolean", "description": "true = 读到了这条消息；false = 读不到（见 error）" },
+                        "message": { "type": ["string", "null"], "description": "读的是哪一条 / 哪一条没读到" },
+                        "data": {
+                            "type": "object",
+                            "properties": {
+                                "message_id": { "type": ["string", "integer"], "description": "反查的消息 id（上游回报时以上游为准）" },
+                                "text": { "type": "string", "description": "渲染后的正文：图片是 `[image: <url>]`，引用段是 `[reply to msg_id=<id>]`" },
+                                "images": { "type": "array", "items": { "type": "string" }, "description": "正文里所有图片 URL（含被引用消息自带的图），kernel 据此下载并内联" }
+                            }
+                        },
+                        "error": { "type": ["string", "null"], "description": "上游原文：消息不存在 / retcode 非 0 / HTTP 或超时" }
+                    }
+                }),
+                &["calls OneBot get_msg API", "text uses the same renderer as inbound messages; images reuse collect_image_urls"],
+                &[
+                    "no OneBot URL configured",
+                    "message_id is required for qq_get_msg",
+                    "OneBot API error (retcode=<n>): message not found",
+                    "HTTP POST <url>: timeout",
+                ],
+            ).with_agent_accessible(),
+            node_doc(
+                "qq_fetch_image_url",
+                "QQ 图片链接只能拿到 URL 时先落盘再看：把消息里的裸图片链接（形如 https://multimedia.nt.qq.com.cn/download?appid=…&rkey=…）下载到 data/media/<sha256>.<ext>，返回 {ok, path, sha256, bytes, mime, error}，随后用 view_image 看 path。只收 *.qq.com / *.qq.com.cn / *.qpic.cn，其余 error 以 outside 开头；20s 超时、超 12MB 直接拒；同一份字节只存一份（重复调用复用同一路径）；401/403 返回 rkey expired or forbidden，请对方重发。",
+                json!({
+                    "type": "object", "required": ["node_id", "url"],
+                    "properties": {
+                        "node_id": { "type": "string", "const": "qq_fetch_image_url" },
+                        "url": { "type": "string", "description": "裸图片链接（消息里的 [image: <url>] / qq_get_msg 的 images[]）；只接受 *.qq.com / *.qpic.cn" },
+                        "data_dir": { "type": "string", "description": "Optional data directory override (cache lands in <data_dir>/media)" }
+                    }
+                }),
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "ok": { "type": "boolean", "description": "true = 图片已在本机缓存里" },
+                        "message": { "type": ["string", "null"] },
+                        "data": {
+                            "type": "object",
+                            "properties": {
+                                "url": { "type": "string" },
+                                "path": { "type": ["string", "null"], "description": "落盘后的本地路径（data/media/<sha256>.<ext>）；view_image 用这个" },
+                                "sha256": { "type": ["string", "null"], "description": "内容的 sha256（文件名就是它）" },
+                                "bytes": { "type": ["integer", "null"], "description": "字节数" },
+                                "mime": { "type": ["string", "null"], "description": "按文件头嗅出来的类型，如 image/png" },
+                                "error": { "type": ["string", "null"] }
+                            }
+                        },
+                        "error": { "type": ["string", "null"] }
+                    }
+                }),
+                &[
+                    "downloads the URL and stores it under data/media/<sha256>.<ext>",
+                    "only QQ image hosts: *.qq.com / *.qq.com.cn / *.qpic.cn (everything else: error starts with 'outside')",
+                    "20s timeout, 12MB cap, 401/403 => 'rkey expired or forbidden'",
+                ],
+                &[
+                    "outside: host '<host>' is not a QQ image host (*.qq.com / *.qpic.cn)",
+                    "HTTP 401 for <url>: rkey expired or forbidden",
+                    "image too large: <n> bytes (max 12582912 bytes)",
+                    "url is required for qq_fetch_image_url",
+                ],
+            ).with_agent_accessible(),
+            node_doc(
                 "qq_system_notify",
                 "Kernel notification handler — receives system messages and forwards to configured test groups. Groups whose reply policy is disabled or that are currently muted are refused; the response lists `sent` and `refused` groups.",
                 json!({
@@ -4976,6 +5568,14 @@ fn api_handle(req: PluginRequest) -> PluginResponse {
 #[doc(hidden)]
 pub fn __test_call_handle(payload: String) -> String {
     api_handle(PluginRequest { payload }).payload
+}
+
+/// Test hook for `tests/*.rs`: the sha256 the image cache names files by, so an
+/// integration test can check `data.sha256` against the bytes it served without
+/// pulling a second hash crate into the dev-dependency graph.
+#[doc(hidden)]
+pub fn __test_sha256_hex(bytes: &[u8]) -> String {
+    sha256::hex_digest(bytes)
 }
 
 export_plugin_api! {
@@ -5232,6 +5832,9 @@ mod poller_tests {
     // never panic or block — rather than the transient flag values.
     #[test]
     fn agent_poller_stops_joins_and_restarts() {
+        let _guard = LIFECYCLE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
         let started = std::time::Instant::now();
         start_agent_poller();
         // A second start is a no-op (both servers call it).
@@ -5895,6 +6498,87 @@ mod serve_tests {
             "stop must release the port"
         );
     }
+
+    /// The runtime's unload path joins threads through `ServiceThreads` and
+    /// never runs the `stop` action, so `POLLER_STARTED` can stay true after
+    /// the pump thread is gone. A restarted service must spawn a fresh poller
+    /// instead of trusting that flag — otherwise the listeners are healthy and
+    /// no message ever reaches the agent.
+    #[test]
+    fn a_dead_poller_ticket_does_not_suppress_a_restart() {
+        let _guard = LIFECYCLE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        stop_agent_poller();
+
+        let dead = ServiceThreads::spawn("qq.poller.dead", || {});
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !dead.is_finished() && std::time::Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(dead.is_finished(), "the sentinel thread must have exited");
+        *POLLER_TICKET
+            .get_or_init(|| Mutex::new(None))
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()) = Some(dead);
+        POLLER_STARTED.store(true, Ordering::SeqCst);
+
+        start_agent_poller();
+        let alive = POLLER_TICKET
+            .get()
+            .and_then(|cell| cell.lock().ok())
+            .is_some_and(|guard| guard.as_ref().is_some_and(|ticket| !ticket.is_finished()));
+        assert!(alive, "a stale flag must not suppress the poller restart");
+
+        stop_agent_poller();
+        assert!(!POLLER_STARTED.load(Ordering::SeqCst));
+    }
+
+    /// The 2026-12-02 shape: `SERVER_RUNNING` is true and a ticket is installed
+    /// (same-generation handle after a reload), but the listening socket died
+    /// with its accept loop. Re-invoking `qq_serve` must not trust the flag; it
+    /// must bind a fresh socket and start a thread that is still alive
+    /// afterwards.
+    #[test]
+    fn qq_serve_rebinds_when_flag_is_true_but_the_socket_is_gone() {
+        let _guard = LIFECYCLE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        stop_qq_serve();
+        stop_agent_poller();
+
+        // A live (not finished) accept ticket that owns no listener: the exact
+        // state a retained image has after its socket was closed elsewhere.
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let stale = ServiceThreads::spawn("qq.http.stale", move || {
+            let _ = release_rx.recv();
+        });
+        *SERVER_RUNNING.lock().unwrap() = true;
+        *EVENT_LOOP_TICKET.lock().unwrap() = Some(stale);
+
+        let port = free_port();
+        assert!(
+            TcpListener::bind(("0.0.0.0", port)).is_ok(),
+            "the stale ticket must not own the port"
+        );
+
+        // The flag says "running"; the port says "nobody is there". The port
+        // must win, otherwise the service answers ok forever with no listener.
+        let response = handle_qq_serve(&start_req(port)).expect("re-invoke");
+        assert!(response.ok);
+        assert!(http_thread_alive(), "a fresh accept thread must be running");
+        assert!(
+            TcpListener::bind(("0.0.0.0", port)).is_err(),
+            "the re-invoke must rebind port {port}"
+        );
+
+        let _ = handle_qq_serve(&stop_req());
+        assert!(!*SERVER_RUNNING.lock().unwrap());
+        assert!(!http_thread_alive());
+        // Release the simulated stale thread; it is not part of the server any
+        // more (the re-invoke replaced its ticket).
+        let _ = release_tx.send(());
+    }
 }
 
 // ═══════════════════════════════════════════════════════════════════════
@@ -6529,6 +7213,184 @@ mod reply_policy_tests {
         });
     }
 
+    // 第五类，也是最要紧的一类：契约是开放式枚举，每补一类就漏掉下一类——
+    // 线上第 23 轮是「怎么老复读我，词穷了？」（吐槽这条聊天本身 / 被说复读时
+    // 的回嘴），它看着像「我没在跟谁说话」，其实是对群里说的；只写正文就被判
+    // no_tool_call，整轮丢弃。所以契约必须给一条**盖过枚举**的兜底规则（写出
+    // 任何一个字都算发言），再加一句收尾前的机械自检（末尾有没有 qq_send /
+    // suspend），把想说的话原样搬进 message。
+    #[test]
+    fn turn_contract_note_has_a_catch_all_rule() {
+        with_isolated_fixtures(|root| {
+            let data_dir = root.join("data");
+            let contract_of = |msg: &IncomingMessage| -> String {
+                let env: Value = serde_json::from_str(&build_envelope(msg)).expect("env");
+                let notes = env["notes"].as_str().unwrap_or_default();
+                let contract = notes
+                    .rsplit_once("[turn contract: ")
+                    .map(|(_, tail)| tail)
+                    .unwrap_or_default();
+                assert!(
+                    !contract.is_empty(),
+                    "the turn contract must be the last note: {notes}"
+                );
+                assert_eq!(
+                    notes.matches("[turn contract: ").count(),
+                    1,
+                    "the catch-all must not spawn a second contract note: {notes}"
+                );
+                contract.to_string()
+            };
+            let display_of = |msg: &IncomingMessage| -> String {
+                let env: Value = serde_json::from_str(&build_envelope(msg)).expect("env");
+                env["display"].as_str().unwrap_or_default().to_string()
+            };
+            let assert_catch_all = |contract: &str, case: &str| {
+                // 「不是清单」「任何一个字」= 兜底规则；「复读」= 线上那一句；
+                // 「没有 qq_send 或 suspend」= 收尾前的机械自检。
+                for required in ["不是清单", "任何一个字", "复读", "没有 qq_send 或 suspend"] {
+                    assert!(
+                        contract.contains(required),
+                        "{case}: the catch-all rule must name {required:?}: {contract}"
+                    );
+                }
+                // 兜底块是**一段**话，不是反复堆叠的句子。
+                assert_eq!(
+                    contract.matches("不是清单").count(),
+                    1,
+                    "{case}: the catch-all must appear once: {contract}"
+                );
+            };
+
+            // ① 群默认（关闭）：兜底规则照样在场（沉默只能是 suspend）。
+            assert_catch_all(&contract_of(&sample_msg()), "disabled group");
+
+            // ② 群允许发言：这一轮最容易写出「没在清单里」的那句吐槽。
+            handle_qq_set_reply_policy(&set_enabled(
+                "qq_set_reply_policy",
+                &data_dir,
+                Some("123456"),
+                true,
+            ))
+            .expect("enable the group");
+            assert_catch_all(&contract_of(&sample_msg()), "enabled group");
+
+            // ③ 私聊：没有群开关，兜底规则同样必须跟着走。
+            let mut private = sample_msg();
+            private.message_type = "private".to_string();
+            private.sender_id = "789".to_string();
+            assert_catch_all(&contract_of(&private), "private");
+
+            // ④ 群被禁言：被说复读时的回嘴一样会被 runtime 丢掉。
+            record_mute(123456, now_ms() as i64 + 600_000);
+            assert_catch_all(&contract_of(&sample_msg()), "muted group");
+            clear_mute(123456);
+
+            // 兜底块只进 notes：history 里的 display 不许带上它（也不许带上契约）。
+            for msg in [&sample_msg(), &private] {
+                let display = display_of(msg);
+                assert!(
+                    !display.contains("不是清单") && !display.contains("turn contract"),
+                    "the catch-all must stay out of history: {display}"
+                );
+            }
+        });
+    }
+
+    // 线上第 444 轮：模型回了一句吐槽（"开包先吃包，这优先度排得明明白白"）就把
+    // 这一轮当成结束了。这不是分类问题——那一句落在哪一类都无所谓——而是**停下来的
+    // 问题**：句子先被当成"助手正文"写出来，写完之后它自己读起来就像一句已经交出去
+    // 的话，于是模型直接停下，`qq_send` 一次都没调。草稿发生在工具调用**之前**，任何
+    // "哪一类算发言"的枚举都管不到它（枚举是在正文写完之后才被想起来的）。所以契约
+    // 还得多约束**生成顺序**：决定要说那句话时，那句话直接写进 message，不要在工具
+    // 调用外面先打一遍草稿，也不要拆成"正文 + 调用"两段。
+    #[test]
+    fn turn_contract_note_forbids_drafting_prose_before_the_call() {
+        with_isolated_fixtures(|root| {
+            let data_dir = root.join("data");
+            let contract_of = |msg: &IncomingMessage| -> String {
+                let env: Value = serde_json::from_str(&build_envelope(msg)).expect("env");
+                let notes = env["notes"].as_str().unwrap_or_default();
+                let contract = notes
+                    .rsplit_once("[turn contract: ")
+                    .map(|(_, tail)| tail)
+                    .unwrap_or_default();
+                assert!(
+                    !contract.is_empty(),
+                    "the turn contract must be the last note: {notes}"
+                );
+                assert_eq!(
+                    notes.matches("[turn contract: ").count(),
+                    1,
+                    "the generation-order rule must not spawn a second contract note: {notes}"
+                );
+                contract.to_string()
+            };
+            let display_of = |msg: &IncomingMessage| -> String {
+                let env: Value = serde_json::from_str(&build_envelope(msg)).expect("env");
+                env["display"].as_str().unwrap_or_default().to_string()
+            };
+            let assert_generation_order = |contract: &str, case: &str| {
+                for required in ["草稿", "不要在工具调用外面", "qq_send", "suspend"] {
+                    assert!(
+                        contract.contains(required),
+                        "{case}: the generation-order rule must name {required:?}: {contract}"
+                    );
+                }
+                // 顺序规则必须落在判据块里：排在第一个枚举例子（"只接一句"）之前，
+                // 否则它读起来就是又一类"例子"，可以像前面几类一样被漏掉。
+                let order = contract.find("草稿").unwrap_or_else(|| {
+                    panic!("{case}: the generation-order rule must be present: {contract}")
+                });
+                let example = contract.find("只接一句").unwrap_or_else(|| {
+                    panic!("{case}: the one-line example must stay: {contract}")
+                });
+                assert!(
+                    order < example,
+                    "{case}: the order rule must precede the enumeration: {contract}"
+                );
+                // 契约仍是**一行**字符串：换行会把它从一条 note 拆成好几行。
+                assert!(
+                    !contract.contains('\n') && !contract.contains('\r'),
+                    "{case}: the contract must stay a single line: {contract}"
+                );
+            };
+
+            // ① 群默认（关闭）：这一轮本来就不该发言，草稿同样是停下来的理由。
+            assert_generation_order(&contract_of(&sample_msg()), "disabled group");
+
+            // ② 群允许发言：第 444 轮就是这一种——句子写完了，于是没调工具。
+            handle_qq_set_reply_policy(&set_enabled(
+                "qq_set_reply_policy",
+                &data_dir,
+                Some("123456"),
+                true,
+            ))
+            .expect("enable the group");
+            assert_generation_order(&contract_of(&sample_msg()), "enabled group");
+
+            // ③ 私聊：没有群开关，草稿一样会把这一轮结束在调用之前。
+            let mut private = sample_msg();
+            private.message_type = "private".to_string();
+            private.sender_id = "789".to_string();
+            assert_generation_order(&contract_of(&private), "private");
+
+            // ④ 群被禁言：这一轮最容易先写一句"我被禁言了"再想工具。
+            record_mute(123456, now_ms() as i64 + 600_000);
+            assert_generation_order(&contract_of(&sample_msg()), "muted group");
+            clear_mute(123456);
+
+            // 顺序规则只进 notes：history 里的 display 不许带上草稿或契约。
+            for msg in [&sample_msg(), &private] {
+                let display = display_of(msg);
+                assert!(
+                    !display.contains("草稿") && !display.contains("turn contract"),
+                    "the order rule must stay out of history: {display}"
+                );
+            }
+        });
+    }
+
     // 第三类 no_tool_call：模型判断"这条不该我答"，于是把推脱 / 交还问题写成
     // 正文交上去（"我又不在学校，问他们呗""这得问他""我不清楚"）。推脱也是
     // 发言，运行时一样不转发，整轮一样按 no_tool_call 丢弃。所以契约必须说清
@@ -6690,6 +7552,279 @@ mod reply_policy_tests {
                 assert!(
                     !display.contains("我也想知道") && !display.contains("turn contract"),
                     "the contract must stay out of history: {display}"
+                );
+            }
+        });
+    }
+
+    // 第六类，也是「枚举打地鼠」本身：线上第 450 轮，模型对一句故事回了一句接梗
+    // (\"开车一回头人没了，这画面太熟了\")，写成裸正文交上去，整轮被判 no_tool_call 丢掉。
+    // 它不属于旁白 / 推脱 / 附和任何一类——它是**新的味道**：把对方那句话复述一遍
+    // 再补一句画面感的玩笑。契约以前把每一类都写成\"这一类算发言\"，读起来就是一张
+    // 清单；新的味道落在清单外，模型就以为不用调工具。所以判据必须排在枚举**前面**
+    // (这一轮你打算写出任何一个字吗)，枚举只是判据的例子，而不是判据本身。
+    #[test]
+    fn turn_contract_note_covers_riffing_replies() {
+        with_isolated_fixtures(|root| {
+            let data_dir = root.join("data");
+            let contract_of = |msg: &IncomingMessage| -> String {
+                let env: Value = serde_json::from_str(&build_envelope(msg)).expect("env");
+                let notes = env["notes"].as_str().unwrap_or_default();
+                let contract = notes
+                    .rsplit_once("[turn contract: ")
+                    .map(|(_, tail)| tail)
+                    .unwrap_or_default();
+                assert!(
+                    !contract.is_empty(),
+                    "the turn contract must be the last note: {notes}"
+                );
+                assert_eq!(
+                    notes.matches("[turn contract: ").count(),
+                    1,
+                    "the rewrite must stay a single contract note: {notes}"
+                );
+                contract.to_string()
+            };
+            let display_of = |msg: &IncomingMessage| -> String {
+                let env: Value = serde_json::from_str(&build_envelope(msg)).expect("env");
+                env["display"].as_str().unwrap_or_default().to_string()
+            };
+            let assert_riff_clause = |contract: &str, case: &str| {
+                for required in ["这画面太熟了", "接梗", "qq_send", "suspend", "no_tool_call"] {
+                    assert!(
+                        contract.contains(required),
+                        "{case}: the contract must name the riffing class ({required}): {contract}"
+                    );
+                }
+                // 判据先于枚举：先给\"这一轮你打算写出任何一个字吗\"，再把
+                // \"只接一句\"这类例子列在后面。反过来读就又成了一张清单。
+                let rule = contract.find("任何一个字").unwrap_or_else(|| {
+                    panic!("{case}: the decision rule must be present: {contract}")
+                });
+                let example = contract.find("只接一句").unwrap_or_else(|| {
+                    panic!("{case}: the one-line example must stay: {contract}")
+                });
+                assert!(
+                    rule < example,
+                    "{case}: the rule must precede the enumeration: {contract}"
+                );
+            };
+
+            // ① 群默认（关闭）：接梗也是发言，只是不许发。
+            assert_riff_clause(&contract_of(&sample_msg()), "disabled group");
+
+            // ② 群允许发言：对别人的话接一句玩笑，同样要进 qq_send 的 message。
+            handle_qq_set_reply_policy(&set_enabled(
+                "qq_set_reply_policy",
+                &data_dir,
+                Some("123456"),
+                true,
+            ))
+            .expect("enable the group");
+            assert_riff_clause(&contract_of(&sample_msg()), "enabled group");
+
+            // ③ 私聊：没有群开关，接梗一样会被 runtime 丢掉。
+            let mut private = sample_msg();
+            private.message_type = "private".to_string();
+            private.sender_id = "789".to_string();
+            assert_riff_clause(&contract_of(&private), "private");
+
+            // ④ 群被禁言：这一轮最容易只想回一句画面感，契约同样点名。
+            record_mute(123456, now_ms() as i64 + 600_000);
+            assert_riff_clause(&contract_of(&sample_msg()), "muted group");
+            clear_mute(123456);
+
+            // 这一类只进 notes：history 里的 display 不许带上契约或那一句。
+            for msg in [&sample_msg(), &private] {
+                let display = display_of(msg);
+                assert!(
+                    !display.contains("这画面太熟了") && !display.contains("turn contract"),
+                    "the contract must stay out of history: {display}"
+                );
+            }
+        });
+    }
+
+    // 线上第 154 轮：群里正在兴奋，模型回了一句“开了开了，看看这波能打成啥样”，写成
+    // 裸正文，然后这一轮就结束了——`qq_send` 一次都没调，runtime 判 no_tool_call 丢掉。
+    // 契约里所有条款都在管**收尾**（“收尾只有两种”、“收尾前先低头看一眼末尾”、
+    // “别先打草稿”），可这一句写在**回合开头**：写完它，模型眼里这一轮就完事了，根本
+    // 走不到收尾那一步。唯一判据（“这一轮你打算写出任何一个字吗”）也够不着它：一声
+    // 起哄不是“我决定对群里说话”的结果，它就是条件反射，没有分类的那一步。所以问题
+    // 不在“哪一类味道漏了”，而在规则钉错了位置——它必须钉在**生成时刻**：这一轮的
+    // 第一个输出必须是工具调用，正文里没有留给你的字的格子，于是喊一声、捧个场、起哄
+    // 都只能落在 message 里。
+    #[test]
+    fn turn_contract_note_anchors_the_head_of_the_turn() {
+        with_isolated_fixtures(|root| {
+            let data_dir = root.join("data");
+            let contract_of = |msg: &IncomingMessage| -> String {
+                let env: Value = serde_json::from_str(&build_envelope(msg)).expect("env");
+                let notes = env["notes"].as_str().unwrap_or_default();
+                let contract = notes
+                    .rsplit_once("[turn contract: ")
+                    .map(|(_, tail)| tail)
+                    .unwrap_or_default();
+                assert!(
+                    !contract.is_empty(),
+                    "the turn contract must be the last note: {notes}"
+                );
+                assert_eq!(
+                    notes.matches("[turn contract: ").count(),
+                    1,
+                    "the head-of-turn rule must not spawn a second contract note: {notes}"
+                );
+                contract.to_string()
+            };
+            let display_of = |msg: &IncomingMessage| -> String {
+                let env: Value = serde_json::from_str(&build_envelope(msg)).expect("env");
+                env["display"].as_str().unwrap_or_default().to_string()
+            };
+            let assert_head_anchor = |contract: &str, case: &str| {
+                for required in [
+                    "第一个输出必须是工具调用",
+                    "起哄",
+                    "开了开了",
+                    "qq_send",
+                    "suspend",
+                ] {
+                    assert!(
+                        contract.contains(required),
+                        "{case}: the head-of-turn rule must name {required:?}: {contract}"
+                    );
+                }
+                // 规则钉在**开头**：排在第一个枚举例子（"只接一句"）之前，否则它读
+                // 起来就是又一类可以漏掉的例子。
+                let head = contract.find("第一个输出必须是工具调用").unwrap_or_else(|| {
+                    panic!("{case}: the head-of-turn rule must be present: {contract}")
+                });
+                let example = contract.find("只接一句").unwrap_or_else(|| {
+                    panic!("{case}: the one-line example must stay: {contract}")
+                });
+                assert!(
+                    head < example,
+                    "{case}: the head-of-turn rule must precede the enumeration: {contract}"
+                );
+                // 仍是一条 note、一行字符串，尾巴上也不能再出现别的 note 标记。
+                assert!(
+                    !contract.contains('\n') && !contract.contains('\r'),
+                    "{case}: the contract must stay a single line: {contract}"
+                );
+                assert!(
+                    !contract.contains('['),
+                    "{case}: nothing may follow the contract: {contract}"
+                );
+            };
+
+            // ① 群默认（关闭）：这一轮本来就不许发言，一声起哄同样是正文。
+            assert_head_anchor(&contract_of(&sample_msg()), "disabled group");
+
+            // ② 群允许发言：第 154 轮就是这一种——喊完那句，这一轮已经结束了。
+            handle_qq_set_reply_policy(&set_enabled(
+                "qq_set_reply_policy",
+                &data_dir,
+                Some("123456"),
+                true,
+            ))
+            .expect("enable the group");
+            assert_head_anchor(&contract_of(&sample_msg()), "enabled group");
+
+            // ③ 私聊：没有群开关，起哄一样会变成裸正文回合。
+            let mut private = sample_msg();
+            private.message_type = "private".to_string();
+            private.sender_id = "789".to_string();
+            assert_head_anchor(&contract_of(&private), "private");
+
+            // ④ 群被禁言：这一轮最容易先喊一句再想工具，契约同样点名。
+            record_mute(123456, now_ms() as i64 + 600_000);
+            assert_head_anchor(&contract_of(&sample_msg()), "muted group");
+            clear_mute(123456);
+
+            // 头锚规则只进 notes：history 里的 display 不许带上它或那句原话。
+            for msg in [&sample_msg(), &private] {
+                let display = display_of(msg);
+                assert!(
+                    !display.contains("开了开了")
+                        && !display.contains("第一个输出必须是工具调用")
+                        && !display.contains("turn contract"),
+                    "the head-of-turn rule must stay out of history: {display}"
+                );
+            }
+        });
+    }
+
+    // 线上第 410 轮：模型回了一句「带不动就别带，回头他自己开战车还乐呵」，写成裸正文就
+    // 停了——`qq_send` 一次都没调，整轮判 no_tool_call 丢掉。这句话在模型眼里不是"我要对
+    // 群里说句话"，而是"我自己心里乐一句"：判据（"这一轮你打算写出任何一个字吗"）要求先
+    // 做一次分类，心里的吐槽没有那一步；枚举单子上的每一类也都对不上它。所以判据必须钉在
+    // **写出来的字**上，而不是**打算说给谁听**上。
+    #[test]
+    fn turn_contract_note_counts_written_words_not_private_amusement() {
+        with_isolated_fixtures(|root| {
+            let data_dir = root.join("data");
+            let contract_of = |msg: &IncomingMessage| -> String {
+                let env: Value = serde_json::from_str(&build_envelope(msg)).expect("env");
+                let notes = env["notes"].as_str().unwrap_or_default().to_string();
+                notes
+                    .rsplit_once("[turn contract: ")
+                    .map(|(_, tail)| tail.to_string())
+                    .unwrap_or_else(|| panic!("the turn contract must be the last note: {notes}"))
+            };
+            let assert_written_words_rule = |contract: &str, case: &str| {
+                for required in ["写出来的字", "心里", "自言自语", "qq_send"] {
+                    assert!(
+                        contract.contains(required),
+                        "{case}: the criterion must sit on the written words, missing {required:?}: {contract}"
+                    );
+                }
+                // 挂在判据上、排在第一个枚举例子之前，否则它读起来就是又一类可以漏掉的例子。
+                let rule = contract.find("写出来的字").unwrap_or_else(|| {
+                    panic!("{case}: the written-words criterion must be present: {contract}")
+                });
+                let example = contract.find("只接一句").unwrap_or_else(|| {
+                    panic!("{case}: the one-line example must stay: {contract}")
+                });
+                assert!(
+                    rule < example,
+                    "{case}: the written-words criterion must precede the enumeration: {contract}"
+                );
+                assert!(
+                    !contract.contains('\n') && !contract.contains('\r'),
+                    "{case}: the contract must stay a single line: {contract}"
+                );
+                assert!(
+                    !contract.contains('['),
+                    "{case}: nothing may follow the contract: {contract}"
+                );
+            };
+
+            assert_written_words_rule(&contract_of(&sample_msg()), "disabled group");
+
+            handle_qq_set_reply_policy(&set_enabled(
+                "qq_set_reply_policy",
+                &data_dir,
+                Some("123456"),
+                true,
+            ))
+            .expect("enable the group");
+            assert_written_words_rule(&contract_of(&sample_msg()), "enabled group");
+
+            let mut private = sample_msg();
+            private.message_type = "private".to_string();
+            private.sender_id = "789".to_string();
+            assert_written_words_rule(&contract_of(&private), "private");
+
+            record_mute(123456, now_ms() as i64 + 600_000);
+            assert_written_words_rule(&contract_of(&sample_msg()), "muted group");
+            clear_mute(123456);
+
+            // 判据只进 notes：history 里的 display 不许带上它。
+            for msg in [&sample_msg(), &private] {
+                let env: Value = serde_json::from_str(&build_envelope(msg)).unwrap_or(Value::Null);
+                let display = env["display"].as_str().unwrap_or_default();
+                assert!(
+                    !display.contains("写出来的字") && !display.contains("turn contract"),
+                    "the written-words criterion must stay out of history: {display}"
                 );
             }
         });
@@ -8215,6 +9350,33 @@ mod tests {
             .clear();
     }
 
+    // 线上第 19 轮：整条消息只有一个 @。渲染后是 `@[id=…,name=…]`（约 25 字节），
+    // 于是 `text.len() > 2` 放行、开了一轮无事可答的回合，模型把那句空话写成裸正文，
+    // 整轮被判 no_tool_call 丢掉。@ 不是说话：剥掉提及之后没有字，就不该起轮。
+    #[test]
+    fn a_bare_mention_does_not_open_a_turn() {
+        for poke in [
+            "@[id=3832224285,name=环]",
+            " @[id=3832224285,name=环] ",
+            "@[id=3832224285,name=环]@[id=3832224285,name=环]",
+            "@[id=3832224285,name=环] ？",
+        ] {
+            assert!(
+                !should_process(poke),
+                "a wordless poke must not open a turn: {poke:?}"
+            );
+            assert!(carries_no_words(poke), "no words in {poke:?}");
+        }
+        for spoken in [
+            "@[id=3832224285,name=环]在吗",
+            "@[id=3832224285,name=环] 图：[image: https://e.com/a.png]",
+            "这是一条正常消息",
+        ] {
+            assert!(should_process(spoken), "this is speech: {spoken:?}");
+            assert!(!carries_no_words(spoken), "this is speech: {spoken:?}");
+        }
+    }
+
     /// The documented poll path (`qq_fetch_messages`) must hand back the same
     /// per-message context the live poller sends through `build_envelope`.
     ///
@@ -8381,6 +9543,7 @@ mod docs_tests {
             "qq_set_reply_policy",
             "qq_get_sent",
             "qq_recall",
+            "qq_get_msg",
         ] {
             let found = ids.iter().any(|id| id == expected);
             assert!(
@@ -8525,6 +9688,243 @@ mod runtime_config_path_tests {
             let foreign = resolved.starts_with("/root/CordisClaw/");
             assert!(!foreign, "resolved={}", resolved.display());
         });
+    }
+}
+
+// ═══════════════════════════════════════════════════════════════════════
+// 裸图片链接落盘（qq_fetch_image_url）：域名闸门、类型嗅探、错误文案。
+// 下载 + 内容寻址写盘的正向链路在 tests/fetch_image_url.rs（本地 tiny_http
+// stub，经 kernel 同一个入口 __test_call_handle 调用）。
+// ═══════════════════════════════════════════════════════════════════════
+#[cfg(test)]
+mod image_fetch_tests {
+    use super::test_support::temp_dir;
+    use super::*;
+
+    fn req(value: Value) -> NodeRequest {
+        serde_json::from_value(value).expect("NodeRequest")
+    }
+
+    // 只认 QQ 图床：`*.qq.com` / `*.qpic.cn`（以及域根本身）。
+    #[test]
+    fn host_gate_accepts_only_qq_image_hosts() {
+        for host in [
+            "multimedia.nt.qq.com.cn",
+            "gchat.qpic.cn",
+            "c2cpicdw.qpic.cn",
+            "qpic.cn",
+            "qq.com",
+            "MULTIMEDIA.NT.QQ.COM.CN",
+        ] {
+            assert!(image_url_host_allowed(host), "{host} must be allowed");
+        }
+        for host in [
+            "evil.com",
+            "qq.com.evil.com",
+            "notqq.com",
+            "qpic.cn.example.org",
+            "",
+            "127.0.0.1",
+        ] {
+            // 回环地址在生产模式下也是拒绝的（测试模式单独允许，见下一段）。
+            if image_host_is_loopback(host) {
+                continue;
+            }
+            assert!(!image_url_host_allowed(host), "{host} must be refused");
+        }
+    }
+
+    // 测试模式下回环地址放行（本地 stub 用），但域名闸门仍然只认 http/https。
+    #[test]
+    fn loopback_is_allowed_in_test_mode() {
+        assert!(image_url_host_allowed("localhost"));
+        assert!(image_url_host_allowed("127.0.0.1"));
+        // 非 http(s) 一律拒绝，错误以 outside 打头。
+        let error = image_url_check("file:///etc/passwd").expect_err("file:// must be refused");
+        assert!(error.starts_with("outside:"), "{error}");
+        let error = image_url_check("ftp://gchat.qpic.cn/a.png").expect_err("ftp must be refused");
+        assert!(error.starts_with("outside:"), "{error}");
+        // QQ 图床形状的 URL（就是入站消息里那种）过闸门。
+        image_url_check(
+            "https://multimedia.nt.qq.com.cn/download?appid=1407&fileid=abc&rkey=xyz",
+        )
+        .expect("a real QQ image URL must pass the host gate");
+        // 其它域名 → outside。
+        let error = image_url_check("https://evil.example.com/a.png")
+            .expect_err("a foreign host must be refused");
+        assert!(error.starts_with("outside:"), "{error}");
+        assert!(error.contains("evil.example.com"), "{error}");
+    }
+
+    // URL 拆分：scheme / host / port，带 userinfo 与 IPv6 也不能把域名搞错。
+    #[test]
+    fn url_split_takes_the_authority_apart() {
+        assert_eq!(
+            split_http_url("https://gchat.qpic.cn/a.png").unwrap(),
+            (
+                "https".to_string(),
+                "gchat.qpic.cn".to_string(),
+                String::new()
+            )
+        );
+        assert_eq!(
+            split_http_url("http://127.0.0.1:8080/x").unwrap(),
+            ("http".to_string(), "127.0.0.1".to_string(), "8080".to_string())
+        );
+        assert_eq!(
+            split_http_url("http://user:pw@[::1]:9/x").unwrap(),
+            ("http".to_string(), "::1".to_string(), "9".to_string())
+        );
+        assert!(split_http_url("gchat.qpic.cn/a.png").is_err());
+        assert!(split_http_url("https://gchat.qpic.cn:ab/a.png").is_err());
+    }
+
+    // 类型按文件头嗅探（URL 后缀不可信），扩展名跟着嗅探结果走。
+    #[test]
+    fn mime_is_sniffed_from_the_bytes() {
+        assert_eq!(sniff_image_mime(b"\x89PNG\r\n\x1a\n...."), "image/png");
+        assert_eq!(sniff_image_mime(&[0xFF, 0xD8, 0xFF, 0x00]), "image/jpeg");
+        assert_eq!(sniff_image_mime(b"GIF89a...."), "image/gif");
+        assert_eq!(sniff_image_mime(b"RIFF\0\0\0\0WEBPVP8 "), "image/webp");
+        assert_eq!(sniff_image_mime(b"BM...."), "image/bmp");
+        assert_eq!(
+            sniff_image_mime(b"<html>nope"),
+            "application/octet-stream"
+        );
+        assert_eq!(image_mime_ext("image/png"), "png");
+        assert_eq!(image_mime_ext("image/jpeg"), "jpg");
+        assert_eq!(image_mime_ext("image/webp"), "webp");
+        assert_eq!(image_mime_ext("application/octet-stream"), "bin");
+    }
+
+    // 缓存目录与存图同一个根：`<data_dir>/media`。
+    #[test]
+    fn cache_dir_is_the_media_dir() {
+        let dir = temp_dir();
+        let dir_s = dir.to_str().unwrap_or_default();
+        assert_eq!(image_cache_dir(Some(dir_s)), dir.join("media"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // 缺 url → ok:false + 一句能照着改的错误；外面域名 → ok:false + outside。
+    #[test]
+    fn missing_url_and_foreign_host_are_ok_false() {
+        let dir = temp_dir();
+        let dir_s = dir.to_str().unwrap_or_default();
+        for request in [
+            json!({ "node_id": "qq_fetch_image_url", "data_dir": dir_s }),
+            json!({ "node_id": "qq_fetch_image_url", "data_dir": dir_s, "url": "   " }),
+        ] {
+            let resp = handle_qq_fetch_image_url(&req(request)).expect("no URL is an answer");
+            assert!(!resp.ok);
+            let error = resp.error.unwrap_or_default();
+            assert!(error.starts_with("url is required for qq_fetch_image_url"), "{error}");
+        }
+
+        let resp = handle_qq_fetch_image_url(&req(json!({
+            "node_id": "qq_fetch_image_url",
+            "data_dir": dir_s,
+            "url": "https://evil.example.com/a.png",
+        })))
+        .expect("a foreign host is an answer");
+        assert!(!resp.ok);
+        let error = resp.error.clone().unwrap_or_default();
+        assert!(error.starts_with("outside:"), "{error}");
+        // 失败响应里 data 与顶层共享同一个 error，模型两处读到的都一样。
+        let data = resp.data.expect("data");
+        assert_eq!(data["error"], json!(error));
+        assert!(data["path"].is_null());
+        // 域名被拒时绝不建目录、绝不写文件。
+        assert!(!dir.join("media").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // 401/403 就是 rkey 过期：文案要直说，而不是一句泛泛的下载失败。
+    #[test]
+    fn expired_links_say_rkey_expired() {
+        let url = "https://multimedia.nt.qq.com.cn/download?rkey=old";
+        for status in [401u16, 403] {
+            let text = image_status_error(url, status);
+            assert!(text.contains("rkey expired or forbidden"), "{text}");
+            assert!(text.contains(&format!("HTTP {status}")), "{text}");
+            assert!(text.contains("ask the sender to resend"), "{text}");
+        }
+        assert!(image_status_error(url, 404).contains("image not found"));
+        assert!(image_status_error(url, 500).contains("download failed"));
+        assert!(
+            image_too_large(IMAGE_FETCH_MAX_BYTES as u64 + 1).contains("image too large"),
+            "the cap must be named"
+        );
+    }
+
+    // 12MB 上限：`Content-Length` 已经超限时连 body 都不用读。
+    #[test]
+    fn oversized_content_length_is_refused_before_reading() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind stub");
+        let addr = listener.local_addr().expect("addr");
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf);
+                let _ = stream.write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
+                        IMAGE_FETCH_MAX_BYTES + 1
+                    )
+                    .as_bytes(),
+                );
+            }
+        });
+        let error = image_fetch_bytes(&format!("http://{addr}/huge.png"))
+            .expect_err("an oversized image must be refused");
+        assert!(error.starts_with("image too large:"), "{error}");
+    }
+
+    // 节点必须进 handle() 分发（kernel 只经 handle() 调插件）。
+    #[test]
+    fn handle_dispatches_the_fetch_node() {
+        let dir = temp_dir();
+        let resp = handle(&req(json!({
+            "node_id": "qq_fetch_image_url",
+            "data_dir": dir.to_str().unwrap_or_default(),
+            "url": "https://evil.example.com/a.png",
+        })))
+        .expect("dispatch");
+        assert_eq!(resp.node_id, "qq_fetch_image_url");
+        assert!(!resp.ok);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // 文档表：节点必须在 docs 里且 agent_accessible（kernel 只认这个标志）。
+    #[test]
+    fn docs_mark_the_fetch_node_agent_accessible() {
+        let node = docs_value()
+            .nodes
+            .into_iter()
+            .find(|node| node.id == "qq_fetch_image_url")
+            .expect("qq_fetch_image_url must be documented");
+        assert!(node.agent_accessible, "agent 必须能把图片链接落盘");
+        assert!(
+            node.summary.contains("先落盘"),
+            "summary must say the purpose: {}",
+            node.summary
+        );
+        assert!(
+            node.summary.contains("outside") && node.summary.contains("12MB"),
+            "summary must name the host gate and the size cap: {}",
+            node.summary
+        );
+        assert_eq!(
+            node.input_schema["properties"]["node_id"]["const"],
+            "qq_fetch_image_url"
+        );
+        assert!(node.input_schema["properties"].get("url").is_some());
+        let data = &node.output_schema["properties"]["data"]["properties"];
+        for field in ["path", "sha256", "bytes", "mime", "error"] {
+            assert!(data.get(field).is_some(), "data.{field} must be declared");
+        }
     }
 }
 

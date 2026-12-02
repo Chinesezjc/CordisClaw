@@ -206,7 +206,14 @@ impl ServiceThreads {
     /// Join every registered thread, waiting at most `timeout` in total.
     ///
     /// Sets the shutdown flag first, so cooperative loops exit without waiting
-    /// for the deadline.
+    /// for the deadline. The flag is **cleared again before this returns**:
+    /// a joint attempt is a request scoped to the threads that existed at that
+    /// moment, not a permanent "this image is dead". The runtime retains the
+    /// image when a thread misses the deadline (`JoinOutcome::TimedOut`), and a
+    /// later start in that same mapping must be able to run its accept loop;
+    /// leaving the flag set made every freshly spawned loop exit on its first
+    /// tick (the 2026-12-02 qq outage: the plugin answered "listening" while
+    /// the thread died immediately, so the port never came back).
     pub fn join_all(timeout: Duration) -> JoinOutcome {
         SHUTDOWN.store(true, Ordering::SeqCst);
         let records: Vec<Arc<ThreadRecord>> = registry_lock().clone();
@@ -221,6 +228,12 @@ impl ServiceThreads {
                 unjoined.push(record.name.clone());
             }
         }
+        // The request has been delivered to every thread that existed above.
+        // A new thread starts from scratch: if the image was retained it must
+        // be restartable, so the stale flag cannot outlive this call. A thread
+        // that missed the deadline may keep running (the image is retained for
+        // it); a later unload attempt signals it again.
+        SHUTDOWN.store(false, Ordering::SeqCst);
         if unjoined.is_empty() {
             JoinOutcome::Joined { count: joined }
         } else {
@@ -356,11 +369,13 @@ mod tests {
     }
 
     // `join_all` is what flips the shutdown flag; cooperative loops rely on it.
+    // It must also clear the flag before returning: a retained image that is
+    // started again must not inherit the previous unload request.
     #[test]
-    fn join_all_requests_shutdown_for_cooperative_loops() {
+    fn join_all_requests_shutdown_for_cooperative_loops_then_clears_it() {
         let _guard = test_lock();
-        // The flag is process-global: an earlier test's `join_all` leaves it
-        // set, which would make the loop exit before its first tick.
+        // The flag is process-global: normalise it at the start so this test
+        // does not depend on whatever ran before it.
         SHUTDOWN.store(false, Ordering::SeqCst);
         let (tick_tx, tick_rx): (Sender<()>, Receiver<()>) = channel();
         let _ticket = ServiceThreads::spawn("unit.cooperative", move || {
@@ -379,7 +394,51 @@ mod tests {
             ServiceThreads::join_all(Duration::from_secs(5)),
             JoinOutcome::Joined { count: 1 }
         );
-        assert!(ServiceThreads::shutdown_requested());
+        assert!(
+            !ServiceThreads::shutdown_requested(),
+            "a finished join must not leave the image marked as shutting down"
+        );
+    }
+
+    // The 2026-12-02 incident: the unload deadline expires, the runtime keeps
+    // the image mapped, and the next `qq_serve` start runs in that same image.
+    // A sticky shutdown flag made the fresh accept loop exit on its first
+    // tick. After `join_all` returns, a newly spawned loop must be able to run.
+    #[test]
+    fn a_retained_image_can_start_a_new_loop_after_a_timed_out_join() {
+        let _guard = test_lock();
+        SHUTDOWN.store(false, Ordering::SeqCst);
+        // A cooperative loop that a join will stop cleanly.
+        let (first_tx, first_rx): (Sender<()>, Receiver<()>) = channel();
+        let _first = ServiceThreads::spawn("unit.first", move || {
+            let _ = first_tx.send(());
+            while !ServiceThreads::shutdown_requested() {
+                thread::sleep(Duration::from_millis(1));
+            }
+        });
+        first_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("first loop must run");
+        assert_eq!(
+            ServiceThreads::join_all(Duration::from_secs(5)),
+            JoinOutcome::Joined { count: 1 }
+        );
+        // Now the "restart": spawn and wait for a tick *after* the join.
+        let (restart_tx, restart_rx): (Sender<()>, Receiver<()>) = channel();
+        let second = ServiceThreads::spawn("unit.restarted", move || {
+            while !ServiceThreads::shutdown_requested() {
+                let _ = restart_tx.send(());
+                thread::sleep(Duration::from_millis(1));
+            }
+        });
+        restart_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("a loop spawned in the retained image must run, not exit on a stale flag");
+        assert_eq!(
+            ServiceThreads::join_all(Duration::from_secs(5)),
+            JoinOutcome::Joined { count: 1 }
+        );
+        assert!(second.is_finished());
     }
 
     // The exit-before-join ordering: each thread drops its own ticket when its

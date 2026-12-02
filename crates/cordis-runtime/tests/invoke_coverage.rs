@@ -1950,6 +1950,7 @@ fn fast_config(max_consecutive_failures: u32, failing_retry_ms: u64) -> ServiceS
         check_interval_ms: 40,
         restart_grace_ms: 40,
         failing_retry_ms,
+        max_failing_retry_ms: failing_retry_ms.max(1) * 4,
         max_consecutive_failures,
     }
 }
@@ -2083,8 +2084,9 @@ fn supervisor_restarts_a_suicide_service_and_reports_unhealthy_qq() {
     host.stop_service_supervisor();
 }
 
-/// Three failed restarts mark the service failing; after that it is probed only
-/// at the slow cadence instead of being restarted on every tick.
+/// Three failed restarts mark the service failing; the supervisor then keeps
+/// retrying it at the slow (exponentially backed-off) cadence instead of either
+/// hammering it or abandoning it forever.
 #[test]
 #[serial_test::serial]
 fn supervisor_marks_a_service_failing_after_three_restarts() {
@@ -2129,6 +2131,7 @@ fn supervisor_marks_a_service_failing_after_three_restarts() {
         check_interval_ms: 40,
         restart_grace_ms: 10_000,
         failing_retry_ms: 10_000,
+        max_failing_retry_ms: 40_000,
         max_consecutive_failures: 3,
     });
     {
@@ -2147,8 +2150,9 @@ fn supervisor_marks_a_service_failing_after_three_restarts() {
     // Rebuild the records so the background loop starts from a clean clock.
     host.set_startup_invocations(vec![suicide, ghost]);
 
-    // 1s backoff while failing, so a 200ms observation window cannot contain
-    // another restart.
+    // 1s initial backoff while failing: long enough that a 120ms observation
+    // window proves there is no hot retry even on a loaded/instrumented
+    // runner, short enough that the test can then observe the slow retry.
     assert!(host.start_service_supervisor(fast_config(3, 1_000)));
 
     wait_until("three failed restarts", Duration::from_secs(10), || {
@@ -2179,11 +2183,26 @@ fn supervisor_marks_a_service_failing_after_three_restarts() {
 
     // Wait less than the failing backoff and prove no hot retry happened.
     let before = health_for(&host.service_health(), "suicide::suicide_serve").restarts;
-    std::thread::sleep(Duration::from_millis(200));
+    std::thread::sleep(Duration::from_millis(120));
     let after = health_for(&host.service_health(), "suicide::suicide_serve").restarts;
     assert_eq!(
         after, before,
         "a failing service must not be restarted on every probe tick"
+    );
+
+    // The 2026-12-02 incident: failing used to be terminal. Once the backoff
+    // elapses the supervisor must try again, and keep trying.
+    wait_until(
+        "a failing service to be retried",
+        Duration::from_secs(10),
+        || health_for(&host.service_health(), "suicide::suicide_serve").restarts > before,
+    );
+    let services = host.service_health();
+    let retried = health_for(&services, "suicide::suicide_serve");
+    assert!(!retried.healthy);
+    assert!(
+        retried.restarts > before,
+        "a failing service must be retried after its backoff"
     );
 
     host.stop_service_supervisor();

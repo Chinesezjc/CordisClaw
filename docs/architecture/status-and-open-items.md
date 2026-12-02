@@ -2,7 +2,7 @@
 
 ## 1. 判定口径
 
-- 本文基于当前仓库现状整理，最近更新：2026-12-01。
+- 本文基于当前仓库现状整理，最近更新：2026-12-02。
 - 历史规划蓝图已经吸收进 [design-blueprint.md](./design-blueprint.md)，因此本文结论来自三类证据的交叉比对：
   - 设计蓝图：[design-blueprint.md](./design-blueprint.md)
   - 架构文档：[system-overview.md](./system-overview.md)、[contracts-and-loading.md](./contracts-and-loading.md)、[runtime-semantics.md](./runtime-semantics.md)、[maintenance-guide.md](./maintenance-guide.md)
@@ -1382,10 +1382,12 @@ last_error、下次检查时间）。
 发现不健康 → 在同进程 `invoke` 同一节点，打印
 `service <fqn> unhealthy -> restarting (attempt N)`；重启后至少等 `restart_grace_ms` 再判定，
 一次故障不会在连续 tick 里烧光重启预算。连续 3 次重启仍不健康 → `failing`，`last_error` 变成
-`failing after 3 restart attempts: <原因>`，之后只按 `failing_retry_ms`（默认 5 分钟）探测，
-不再高频重启；期间若恢复健康则清零并退出 failing。**进程在任何路径都不会因服务失败而退出**：
-`run_startup_invocation` 失败只记日志，supervisor 的 restart 失败只记 `last_error`，没有
-`process::exit`。
+`failing after 3 restart attempts: <原因>`。**`failing` 是慢重试态、不是终态**（2026-12-02
+修正，见 3.47）：首次退避 `failing_retry_ms`（默认 5 分钟），之后每次翻倍、封顶
+`max_failing_retry_ms`（默认 30 分钟），每次到期都真的再 `invoke` 一次，诊断行是
+`service <fqn> retrying after failing (attempt N)`；只有探针报 healthy 才清零退出 failing。
+**进程在任何路径都不会因服务失败而退出**：`run_startup_invocation` 失败只记日志，supervisor
+的 restart 失败只记 `last_error`，没有 `process::exit`。
 
 **可观测性**：`get_kernel_status` 新增 `services: [{fqn, healthy, restarts, last_restart_ms,
 last_error}]`。`RuntimeHost::service_health()` 在**读取时重新探针**，所以两次 loop tick 之间
@@ -1529,6 +1531,58 @@ runner，worker 上重新执行 `guard_iteration_channel_speak`，所以渠道�
   ≥ 300ms（回合未被阻塞）。
 - `cordis-agent`：两种 target 形状的 dispatch、三种畸形参数逐字节错误、`get_task` 透传、
   两个工具在 `tool_specs()` 中可见。
+
+### 3.47 failing 不再是终态 + 陈旧的线程 shutdown 标志（2026-12-02）
+
+**事故**：QQ 断流 20 小时。`get_service_health` 显示 `qq::qq_serve healthy=false restarts=6`、
+`qq::qq_ws_serve healthy=false restarts=5`，`last_restart_ms` 停在 04:51；最后一条恢复日志
+是 `failing after …`，之后再无任何 restart 尝试。两个根因叠加：
+
+**根因 A：`failing` 被当成终态。** `ServiceRecord::observe` 在 `failing` 分支里只
+`set last_error + 下次探测`，返回 `ServiceAction::Failing`；`host/service_guard.rs` 只在
+`ServiceAction::Restart` 时 invoke。于是连续失败 3 次后，临时故障变成永久死亡，只有人工重启
+进程能恢复——这次就是 18 小时。
+
+**修法**：`failing` 改为慢重试态。`ServiceAction::Failing` 只在“刚进入 failing”那一轮返回
+一次；之后每个到期的探针返回 `Restart`，由 `record_restart` 重排下一次：
+`failing_retry_ms × 2^k`、封顶 `max_failing_retry_ms`、下限 `failing_retry_ms`（配置新增
+`max_failing_retry_ms`，默认 300 s → 1 800 s）。观测到 healthy 时 `failing`、连续失败计数、
+退避全部清零。service_guard 对慢重试打印独立诊断
+`service <fqn> retrying after failing (attempt N)`，与最初三次的
+`unhealthy -> restarting (attempt N)` 区分。默认节奏：5 min → 10 → 20 → 30 → 30 …，永不放弃。
+
+**根因 B：插件镜像里的 `ServiceThreads` shutdown 标志从不清除。** `run_event_loop`
+（`fixtures/plugins/qq/src/lib.rs`）的退出条件里有
+`|| ServiceThreads::shutdown_requested()`；`start_ws_server` 同样。这个标志是**插件镜像
+全局**的：`ServiceThreads::join_all`（runtime 在 `unload_plugin_library` 里调用）先置 true，
+但从不清回 false。reload 的卸载若因某个线程（典型是正在跑 agent 回合的 poller）超过 5 s
+join 超时，runtime 会保留该镜像（`unload_joined_with_timeout` → `retain_with_diagnostic`），
+下一次 `qq_serve` 的 `dlopen` 拿回的是**同一份映射、同一批静态变量**：`handle_qq_serve`
+老老实实 bind 了端口、spawn 了新线程，但新线程第一拍就读到陈旧的
+`shutdown_requested() == true` 立刻退出——socket 随之关闭。于是插件回答 "HTTP server
+listening"（`ok=true`），健康探针却永远 unhealthy；WS 还会先打印
+`[qq] WebSocket server listening on port 8002` 再静默退出，正好对现场那两行日志。
+`SERVER_RUNNING`/`SERVER_GENERATION`/`http_thread_alive` 都覆盖不了这条路径：它们只能证明
+“旧线程没了”，不能证明“新线程不会立刻死”。
+
+**修法**：`ServiceThreads::join_all` 在 join 结束（含超时）后把 `SHUTDOWN` 清回 false——
+关闭请求只属于调用那一刻存在的线程；被保留的镜像再次起服务时不得继承上一代的关闭请求。
+`fixtures/plugins/qq` 同时补上现场缺失的诊断：HTTP accept 线程启动/退出都打印
+`[qq] HTTP server listening on port <p> (generation <g>)` / `shutting down`，让“bind 了但
+线程立刻死”在事后可辨认。`qq_serve`/`qq_ws_serve` 的幂等判据保持“标志 + 线程 + 端口探针”
+三者同时成立才算在跑，端口能重新 bind 就必须重 bind。
+
+**测试**：
+- `service::supervisor::tests`：`failing` 到期返回 `Restart`（等待期内 `Idle`）、退避序列
+  1 s/2 s/3 s 封顶、失败重启在 failing 下仍走封顶退避、healthy 清空 failing/退避。
+- `invoke_coverage::supervisor_marks_a_service_failing_after_three_restarts`：进入 failing
+  后先证明 120 ms 内无热重试，再等到 `restarts` 继续增长（慢重试真的发生）。
+- `cordis-plugin-sdk::service_threads::tests`：`join_all` 结束后
+  `shutdown_requested() == false`；被保留的镜像里新 spawn 的协作循环能真正跑起来
+  （未修前该用例以 “Disconnected” 失败，已实测）。
+- `fixtures/plugins/qq` `serve_tests::qq_serve_rebinds_when_flag_is_true_but_the_socket_is_gone`：
+  标志为 true、ticket 还活着但没有 socket 时再次 invoke 必须重新 bind（把判据退回
+  `if !*running` 会失败，已实测）。
 
 ## 4. 部分完成
 
