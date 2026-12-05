@@ -572,4 +572,121 @@ mod tests {
         assert!(text.contains("<|DSML|invoke name=\"weird\">"), "{text}");
         assert!(!text.contains("<|DSML|parameter"), "{text}");
     }
+
+    /// The exact shape of the 2026-12-05 `request_iteration` whose `plugin_path`
+    /// looked lost: a long `instruction` comes first (newlines, backticks, a
+    /// JSON literal, Chinese), `plugin_path` last, and a `suspend` invoke
+    /// follows in the same `<|DSML|calls>` wrapper.
+    ///
+    /// The instruction must not swallow the next parameter, and the second
+    /// invoke's name must never appear in the first call's parameters.
+    #[test]
+    fn a_long_instruction_does_not_swallow_the_plugin_path() {
+        let text = r#"<｜｜DSML｜｜ calls>
+<｜｜DSML｜｜ invoke name="request_iteration">
+<｜｜DSML｜｜ parameter name="instruction" string="true">在 `plugins/qq/src/lib.rs` 的 `docs_value()` 里，那段 system hint（`Some("...")`，从 "QQ 渠道说明" 开始的那个字符串）中，在【引用某条消息】那一行之后、【你的身份】之前，插入一行新的说明，讲清楚怎么给别人的消息贴表情回应：
+
+【贴表情】给某条消息挂 QQ 的「表情回应」：qq_entry 的 call 动作转调 OneBot 的 set_msg_emoji_like —— {"action":"call","payload":{"endpoint":"set_msg_emoji_like","body":{"message_id":<消息id>,"emoji_id":"<表情id>"}}}；常用 emoji_id 有 "66"（点赞）等，返回 retcode 0 就是挂上了。
+
+要求：
+1. 只改这一处 system hint 字符串的内容，别的节点文档、逻辑、Cargo.toml 都不要动。
+2. 保持原来的 `\n` 分行风格和转义写法（这一行以 "\n" 结尾再接下一行）。
+3. 改完跑 `cargo test -p qq`，要全绿。</｜｜DSML｜｜ parameter>
+<｜｜DSML｜｜ parameter name="plugin_path" string="true">qq</｜｜DSML｜｜ parameter>
+</｜｜DSML｜｜ invoke>
+<｜｜DSML｜｜ invoke name="suspend">
+
+</｜｜DSML｜｜ invoke>
+</｜｜DSML｜｜ calls>"#;
+        let calls = parse(text);
+        assert_eq!(calls.len(), 2, "{calls:?}");
+        assert_eq!(calls[0].name, "request_iteration");
+        assert_eq!(calls[0].arguments()["plugin_path"], "qq");
+        let instruction = calls[0].arguments()["instruction"]
+            .as_str()
+            .expect("instruction stays text")
+            .to_string();
+        assert!(instruction.contains("贴表情"), "{instruction}");
+        assert!(instruction.contains("cargo test -p qq"), "{instruction}");
+        assert_eq!(calls[1].name, "suspend");
+        assert!(calls[1].params.is_empty());
+        for (name, value) in &calls[0].params {
+            assert!(!value.contains("suspend"), "{name} leaked: {value}");
+        }
+    }
+
+    /// The model sometimes puts `plugin_path` before `instruction` and
+    /// sometimes after. Either order must produce the same arguments.
+    #[test]
+    fn parameter_order_does_not_change_the_parsed_arguments() {
+        let path_first = r#"<|DSML|invoke name="request_iteration">
+<|DSML|parameter name="plugin_path" string="true">/qq</|DSML|parameter>
+<|DSML|parameter name="instruction" string="true">改 `docs_value()`：{"action":"call"} 贴表情</|DSML|parameter>
+</|DSML|invoke>"#;
+        let instruction_first = r#"<|DSML|invoke name="request_iteration">
+<|DSML|parameter name="instruction" string="true">改 `docs_value()`：{"action":"call"} 贴表情</|DSML|parameter>
+<|DSML|parameter name="plugin_path" string="true">/qq</|DSML|parameter>
+</|DSML|invoke>"#;
+        let first = parse(path_first);
+        let second = parse(instruction_first);
+        assert_eq!(first.len(), 1);
+        assert_eq!(second.len(), 1);
+        assert_eq!(first[0].arguments(), second[0].arguments());
+        assert_eq!(first[0].arguments()["plugin_path"], "/qq");
+    }
+
+    /// Adjacent invokes in one `<|DSML|calls>` wrapper keep their own
+    /// parameters: a parameter value never runs past its invoke's own end.
+    #[test]
+    fn adjacent_invokes_never_share_parameter_text() {
+        let text = r#"<|DSML|invoke name="request_iteration">
+<|DSML|parameter name="instruction" string="true">edit the docs</|DSML|parameter>
+<|DSML|parameter name="plugin_path" string="true">qq</|DSML|parameter>
+</|DSML|invoke>
+<|DSML|invoke name="suspend">
+</|DSML|invoke>"#;
+        let calls = parse(text);
+        assert_eq!(calls.len(), 2, "{calls:?}");
+        assert_eq!(
+            calls[0].params,
+            vec![
+                ("instruction".to_string(), "edit the docs".to_string()),
+                ("plugin_path".to_string(), "qq".to_string()),
+            ]
+        );
+        assert!(calls[1].params.is_empty());
+        for (name, value) in &calls[0].params {
+            assert!(!value.contains("suspend"), "{name} leaked: {value}");
+        }
+    }
+
+    /// A parameter's value comes from its own tag body only. When that body is
+    /// empty and its closing tag is missing, the value stops at the invoke's
+    /// own end — it must never reach forward into the next invoke's name.
+    #[test]
+    fn a_parameter_value_stops_at_its_own_invoke() {
+        let text = r#"<|DSML|invoke name="request_iteration"><|DSML|parameter name="plugin_path" string="true"></|DSML|invoke><|DSML|invoke name="suspend"></|DSML|invoke>"#;
+        let calls = parse(text);
+        assert_eq!(calls.len(), 2, "{calls:?}");
+        assert_eq!(calls[0].arguments()["plugin_path"], "");
+        assert!(calls[0]
+            .params
+            .iter()
+            .all(|(_, value)| !value.contains("suspend")));
+    }
+
+    /// A closing-tag-shaped fragment inside a text parameter ends that
+    /// parameter early (the dialect has no escaping), but it must not corrupt
+    /// the parameters that follow it.
+    #[test]
+    fn an_embedded_closing_tag_does_not_corrupt_the_next_parameter() {
+        let text = r#"<|DSML|invoke name="request_iteration">
+<|DSML|parameter name="instruction" string="true">before </|DSML|parameter> after
+<|DSML|parameter name="plugin_path" string="true">qq</|DSML|parameter>
+</|DSML|invoke>"#;
+        let calls = parse(text);
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        assert_eq!(calls[0].arguments()["instruction"], "before ");
+        assert_eq!(calls[0].arguments()["plugin_path"], "qq");
+    }
 }

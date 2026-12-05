@@ -253,10 +253,82 @@ fn execute_records_missing_registry_trace_for_ghost_upstream_node() {
     assert!(trace.request_payload.is_none());
 }
 
+// A bootable host over an empty artifact index: enough to drive
+// `RuntimeHost::execute` against a target that does not exist. The `TempDir`
+// is returned so the workspace outlives the host.
+fn host_with_empty_index() -> (TempDir, RuntimeHost) {
+    let temp = TempDir::new().expect("tempdir");
+    let fixtures = temp.path().join("fixtures");
+    let artifacts = fixtures.join("artifacts");
+    fs::create_dir_all(&artifacts).expect("create artifacts dir");
+    fs::write(
+        artifacts.join("index.json"),
+        r#"{"schema_version":2,"generated_at":"2026-07-24T00:00:00Z","topo_order":[],"entries":[]}"#,
+    )
+    .expect("write empty index");
+    let host = RuntimeHost::boot(&fixtures).expect("boot on empty index");
+    (temp, host)
+}
+
+// A bare node name is a malformed `execute_target` argument, not a plugin. It
+// must not leave an issue rooted at that name: such an issue used to hijack
+// every later `request_iteration`. A real `<plugin>::<node>` failure still
+// files one, for the plugin it names.
+#[test]
+fn execute_files_no_issue_for_a_bare_node_name() {
+    let (_temp, host) = host_with_empty_index();
+    let err = host
+        .execute("suspend", json!({}))
+        .expect_err("no such target");
+    assert_eq!(
+        err.to_string(),
+        "invalid argument: registered node not found: suspend"
+    );
+    assert!(
+        host.kernel().plugin_issues().is_empty(),
+        "a bare node name is not a plugin root"
+    );
+
+    // An empty plugin part names nothing either.
+    host.execute("::missing", json!({}))
+        .expect_err("no such target");
+    assert!(host.kernel().plugin_issues().is_empty());
+
+    // A plugin-qualified target files the issue for its plugin.
+    host.execute("ghostplug::missing", json!({}))
+        .expect_err("no such target");
+    let issues = host.kernel().plugin_issues();
+    assert_eq!(issues.len(), 1);
+    assert_eq!(issues[0].root_plugin_path, "ghostplug");
+    assert_eq!(issues[0].source, KernelPluginIssueSource::InvokeFailure);
+    assert_eq!(
+        issues[0].summary,
+        "execute failure for ghostplug::missing: \
+         invalid argument: registered node not found: ghostplug::missing"
+    );
+}
+
+// The derivation behind the guard: only a `plugin::node` split yields a root.
+#[test]
+fn execute_failure_plugin_path_requires_a_plugin_qualifier() {
+    assert_eq!(
+        super::execute_failure_plugin_path("qq::qq_send"),
+        Some("qq")
+    );
+    assert_eq!(
+        super::execute_failure_plugin_path("nested/qq::node"),
+        Some("nested/qq")
+    );
+    assert_eq!(super::execute_failure_plugin_path("a::b::c"), Some("a"));
+    assert_eq!(super::execute_failure_plugin_path("suspend"), None);
+    assert_eq!(super::execute_failure_plugin_path("::node"), None);
+}
+
 // begin_plugin_iteration (private) + select_issue_for_request comparator.
-// A hermetic kernel with two OPEN issues of different source priority; a
-// no-issue-id request auto-selects, running the sort comparator, and the
-// highest-priority issue (LoadFailure=0) is chosen + flipped to Running.
+// A hermetic kernel with two OPEN issues of different source priority; a bare
+// queue dispatch (no issue id, no target paths, no instruction) auto-selects,
+// running the sort comparator, and the highest-priority issue (LoadFailure=0)
+// is chosen + flipped to Running.
 #[test]
 fn begin_plugin_iteration_auto_selects_highest_priority_issue() {
     let temp = TempDir::new().expect("tempdir");
@@ -275,7 +347,8 @@ fn begin_plugin_iteration_auto_selects_highest_priority_issue() {
             &KernelPluginIterationRequest {
                 issue_id: None,
                 target_plugin_paths: Vec::new(),
-                instruction: Some("auto".to_string()),
+                // Queue dispatch: nothing names a target or a change.
+                instruction: None,
                 edit_plan: None,
                 manual_approved: false,
                 tests_command: None,
@@ -295,6 +368,90 @@ fn begin_plugin_iteration_auto_selects_highest_priority_issue() {
         .find(|i| i.issue_id == load.issue_id)
         .expect("load issue present");
     assert_eq!(running.status, KernelPluginIssueStatus::Running);
+}
+
+// A request that names its own target must not be hijacked by an unrelated
+// OPEN issue. This is the 2026-12-05 incident: `execute_target
+// {"node_fqn":"suspend"}` filed an InvokeFailure issue rooted at "suspend",
+// after which every `request_iteration(plugin_path="/qq")` adopted that root
+// and died with "plugin subtree not found for suspend". The agent then blamed
+// the plugin build for a package that does not exist.
+#[test]
+fn an_open_issue_does_not_hijack_an_explicit_iteration_target() {
+    let temp = TempDir::new().expect("tempdir");
+    let config = crate::config::RuntimeConfig::default();
+    let kernel = RuntimeKernel::new(temp.path(), &config);
+    let issue = kernel.observe_plugin_issue(
+        KernelPluginIssueSource::InvokeFailure,
+        "suspend",
+        "execute failure for suspend: invalid argument: registered node not found: suspend",
+    );
+    let snapshot = snapshot_with_ghost_upstream_node();
+    let prepared = kernel
+        .begin_plugin_iteration(
+            &snapshot,
+            &KernelPluginIterationRequest {
+                issue_id: None,
+                target_plugin_paths: vec!["ghostplug".to_string()],
+                instruction: Some("add the sticker line to the channel docs".to_string()),
+                edit_plan: None,
+                manual_approved: false,
+                tests_command: None,
+                safety_command: None,
+                verify_profile: None,
+                quality_score: None,
+            },
+        )
+        .expect("an explicit target wins over the open-issue queue");
+    assert_eq!(prepared.root_plugin_path, "ghostplug");
+    assert_eq!(prepared.target_plugin_paths, vec!["ghostplug".to_string()]);
+    // The unrelated issue stays Open for the queue to dispatch later.
+    let untouched = kernel
+        .plugin_issues()
+        .into_iter()
+        .find(|observed| observed.issue_id == issue.issue_id)
+        .expect("issue present");
+    assert_eq!(untouched.status, KernelPluginIssueStatus::Open);
+}
+
+// Root-workspace mode (`plugin_path: "/"`) carries an instruction but no
+// target paths. An open issue must not re-root it either — that silently ran
+// the iteration against a non-existent "suspend" subtree.
+#[test]
+fn an_open_issue_does_not_re_root_a_root_workspace_iteration() {
+    let temp = TempDir::new().expect("tempdir");
+    let config = crate::config::RuntimeConfig::default();
+    let kernel = RuntimeKernel::new(temp.path(), &config);
+    let issue = kernel.observe_plugin_issue(
+        KernelPluginIssueSource::LoadFailure,
+        "suspend",
+        "plugin iteration rebuild failed for suspend",
+    );
+    let snapshot = snapshot_with_ghost_upstream_node();
+    let prepared = kernel
+        .begin_plugin_iteration(
+            &snapshot,
+            &KernelPluginIterationRequest {
+                issue_id: None,
+                target_plugin_paths: Vec::new(),
+                instruction: Some("edit any plugin under plugins/".to_string()),
+                edit_plan: None,
+                manual_approved: false,
+                tests_command: None,
+                safety_command: None,
+                verify_profile: None,
+                quality_score: None,
+            },
+        )
+        .expect("root workspace mode prepares");
+    assert_eq!(prepared.root_plugin_path, "");
+    assert_eq!(prepared.target_plugin_paths, vec!["ghostplug".to_string()]);
+    let untouched = kernel
+        .plugin_issues()
+        .into_iter()
+        .find(|observed| observed.issue_id == issue.issue_id)
+        .expect("issue present");
+    assert_eq!(untouched.status, KernelPluginIssueStatus::Open);
 }
 
 // begin_plugin_iteration active-guard arm: a second begin while one is

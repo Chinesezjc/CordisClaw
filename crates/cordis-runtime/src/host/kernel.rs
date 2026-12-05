@@ -296,6 +296,16 @@ impl RuntimeKernel {
                 }
             });
         }
+        // A caller that names its own target — or writes its own instruction —
+        // has already decided what to work on. The open-issue queue is only a
+        // dispatch mechanism for a bare request (no issue id, no paths, no
+        // instruction). Letting it override an explicit target is what turned a
+        // stale issue rooted at a non-plugin name (`execute_target
+        // {"node_fqn":"suspend"}`) into "plugin subtree not found for suspend"
+        // on every `request_iteration`, no matter which plugin was asked for.
+        if !request.target_plugin_paths.is_empty() || request.instruction.is_some() {
+            return Ok(None);
+        }
         let mut candidates = issues
             .values()
             .filter(|issue| issue.status == KernelPluginIssueStatus::Open)

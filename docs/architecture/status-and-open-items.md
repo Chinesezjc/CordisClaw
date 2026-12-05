@@ -2,7 +2,7 @@
 
 ## 1. 判定口径
 
-- 本文基于当前仓库现状整理，最近更新：2026-12-02。
+- 本文基于当前仓库现状整理，最近更新：2026-12-05。
 - 历史规划蓝图已经吸收进 [design-blueprint.md](./design-blueprint.md)，因此本文结论来自三类证据的交叉比对：
   - 设计蓝图：[design-blueprint.md](./design-blueprint.md)
   - 架构文档：[system-overview.md](./system-overview.md)、[contracts-and-loading.md](./contracts-and-loading.md)、[runtime-semantics.md](./runtime-semantics.md)、[maintenance-guide.md](./maintenance-guide.md)
@@ -70,6 +70,36 @@
 新增行）、`iterate_plugins_promotes_even_when_the_audit_path_is_a_file`
 （promote 不受影响）、`iterate_plugins_blocks_without_canary_then_approve_promotes`
 （Blocked→Promoted）、`genuine_stage_failure_still_rolls_back`（RolledBack 记录）。
+
+### 3.0e 显式迭代目标被无关 issue 劫持（2026-12-05）
+
+**症状**：`request_iteration(plugin_path="/qq")` 连续 3 次报
+`invalid argument: plugin subtree not found for suspend`，参数里 `plugin_path`
+明明解析正确，agent 因此误判"构建时找不到一个叫 suspend 的包"。
+
+**根因**：`Host::execute` 对裸节点名失败（`execute_target {"node_fqn":"suspend"}`
+→ `registered node not found`）也按 `split("::").next()` 把整个名字当插件路径，
+登记了 `plugin-issue-suspend-3`（source=invoke_failure）。随后
+`RuntimeKernel::begin_plugin_iteration` 在 `issue_id` 为空时无条件
+`select_issue_for_request` 返回队列里优先级最高的 open issue，并用它的
+`root_plugin_path` 覆盖调用方显式传入的 `target_plugin_paths`——于是每个
+`request_iteration` 都被这个并不存在的 `suspend` 子树劫持；迭代重建又把这个
+根写成 `load_failure` issue，循环持续。
+
+**修复**：
+- `select_issue_for_request`：显式给了 `target_plugin_paths` 或 `instruction`
+  的请求不再从 open-issue 队列选 issue（队列只服务"什么都没指定"的裸派发）。
+- `Host::execute`：只有 `<plugin>::<node>` 形态的 FQN 才登记 issue；裸节点名与
+  空插件段不再是插件根（`execute_failure_plugin_path`）。
+- `request_iteration` 工具入口拒绝空 `plugin_path` / 空 `instruction`，
+  逐字节给出 `request_iteration needs a plugin path such as "/qq" or "/" for
+  the whole workspace`（`"/"` 仍是根工作区模式）。
+
+测试：`an_open_issue_does_not_hijack_an_explicit_iteration_target`、
+`an_open_issue_does_not_re_root_a_root_workspace_iteration`（修前复现
+`plugin subtree not found for suspend`）、`execute_files_no_issue_for_a_bare_node_name`、
+`execute_failure_plugin_path_requires_a_plugin_qualifier`、
+`request_iteration_rejects_blank_arguments_byte_exactly`。
 
 ### 3.0c 构建产物体积治理（2026-11-18）
 

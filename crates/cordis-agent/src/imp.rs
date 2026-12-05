@@ -2431,6 +2431,7 @@ impl<'a, H: AgentToolHost + ?Sized> AgentBackend for RuntimeShellAgentBackend<'a
             }
             AGENT_TOOL_REQUEST_ITERATION => {
                 let args = parse_tool_value_arguments::<RequestIterationArgs>(arguments, name)?;
+                validate_request_iteration_args(&args)?;
                 self.host.agent_request_iteration(
                     self.session_id,
                     &args.plugin_path,
@@ -3225,6 +3226,26 @@ fn resolve_start_task_target(args: &StartTaskArgs) -> Result<(String, String), R
             Ok((plugin_path.to_string(), node_id.to_string()))
         }
     }
+}
+
+/// Reject a blank `plugin_path`/`instruction` before the host sees it.
+///
+/// A blank path used to slip through as root-workspace mode and then fail as
+/// "plugin subtree not found for <something>", blaming a plugin the caller
+/// never named. Both fields are required; `"/"` is the explicit root-workspace
+/// spelling, so it is not blank.
+fn validate_request_iteration_args(args: &RequestIterationArgs) -> Result<(), RuntimeError> {
+    if args.plugin_path.trim().is_empty() {
+        return Err(RuntimeError::InvalidArgument {
+            message: "request_iteration needs a plugin path such as \"/qq\" or \"/\" for the whole workspace".to_string(),
+        });
+    }
+    if args.instruction.trim().is_empty() {
+        return Err(RuntimeError::InvalidArgument {
+            message: "request_iteration needs an instruction describing the change".to_string(),
+        });
+    }
+    Ok(())
 }
 
 fn shell_agent_tools() -> Vec<AgentToolSpec> {
@@ -4597,6 +4618,44 @@ mod tests {
             err(json!({"plugin_path": "demo"})),
             "invalid argument: start_task needs node_id when plugin_path is given"
         );
+    }
+
+    #[test]
+    fn request_iteration_rejects_blank_arguments_byte_exactly() {
+        let host = FakeHost::default();
+        let mut backend = task_backend(&host);
+        let mut err = |args: Value| {
+            backend
+                .execute_tool(AGENT_TOOL_REQUEST_ITERATION, args, &mut Vec::new())
+                .expect_err("blank argument")
+                .to_string()
+        };
+        assert_eq!(
+            err(json!({"plugin_path": "", "instruction": "add the sticker line"})),
+            "invalid argument: request_iteration needs a plugin path such as \"/qq\" \
+             or \"/\" for the whole workspace"
+        );
+        assert_eq!(
+            err(json!({"plugin_path": "   ", "instruction": "add the sticker line"})),
+            "invalid argument: request_iteration needs a plugin path such as \"/qq\" \
+             or \"/\" for the whole workspace"
+        );
+        assert_eq!(
+            err(json!({"plugin_path": "/qq", "instruction": "\n\t "})),
+            "invalid argument: request_iteration needs an instruction describing the change"
+        );
+
+        // "/" is the explicit root-workspace spelling, and a non-blank pair is
+        // dispatched to the host.
+        let value = backend
+            .execute_tool(
+                AGENT_TOOL_REQUEST_ITERATION,
+                json!({"plugin_path": "/", "instruction": "edit the channel docs"}),
+                &mut Vec::new(),
+            )
+            .expect("root workspace request");
+        assert_eq!(value["ok"], true);
+        assert_eq!(value["summary"], "mock iteration");
     }
 
     #[test]
