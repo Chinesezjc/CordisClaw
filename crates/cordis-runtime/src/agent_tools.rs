@@ -250,6 +250,10 @@ pub const AGENT_TOOL_LIST_DIRECTORY: &str = "list_directory";
 /// 取回一张被请求体预算剥成占位符的图片（内容寻址缓存 `data/media/<sha256>`）。
 pub const AGENT_TOOL_VIEW_IMAGE: &str = "view_image";
 pub const AGENT_TOOL_SEARCH_CODE: &str = "search_code";
+/// 真正执行一个程序：`shell_words` 拆成 argv 后直接 dispatch argv[0]，不经过
+/// 任何 shell。它**不是**内核自省工具，调用/结果对会正常留在会话历史里
+/// （见 [`KERNEL_INTROSPECTION_TOOLS`]）。
+pub const AGENT_TOOL_RUN_COMMAND: &str = "run_command";
 pub const AGENT_TOOL_WRITE_FILE: &str = "write_file";
 pub const AGENT_TOOL_REPLACE_IN_FILE: &str = "replace_in_file";
 pub const AGENT_TOOL_REVERT_CHANGES: &str = "revert_changes";
@@ -1417,6 +1421,12 @@ pub struct BuildPluginsArgs {
 pub struct RunPluginTestArgs {
     #[serde(default)]
     pub command: Option<String>,
+}
+/// `run_command` 的入参：一条 argv 形式的命令串（POSIX 引号由 host 实现里的
+/// `shell_words` 分词处理，没有 shell 展开）。
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+pub struct RunCommandArgs {
+    pub command: String,
 }
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]

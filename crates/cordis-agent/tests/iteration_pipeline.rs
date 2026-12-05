@@ -2037,3 +2037,84 @@ fn backend_run_plugin_test_uses_prepared_tests_command_fallback() {
     let cmd = out.get("command").and_then(Value::as_str).expect("command");
     assert_eq!(cmd, "cargo test --quiet -p mini --lib");
 }
+
+/// The bot's actual complaint was "shell 那条我调不了，没权限": an iteration
+/// session must advertise `run_command` and really run the argv in the
+/// workspace, with the failure cases surfaced as errors instead of panics.
+#[test]
+fn backend_run_command_is_advertised_and_runs_a_real_argv() {
+    let (_temp, host) = empty_host();
+    with_backend(&host, |backend| {
+        let tools = AgentBackend::tool_specs(backend);
+        assert!(
+            tools.iter().any(|tool| tool.name == "run_command"),
+            "iteration sessions must advertise run_command: {:?}",
+            tools.iter().map(|tool| &tool.name).collect::<Vec<_>>()
+        );
+
+        let out = AgentBackend::execute_tool(
+            backend,
+            "run_command",
+            json!({"command": "echo hi"}),
+            &mut Vec::new(),
+        )
+        .expect("echo runs");
+        assert_eq!(out["stdout"], "hi\n");
+        assert_eq!(out["stderr"], "");
+        assert_eq!(out["exit_code"], 0);
+
+        // A non-zero exit is reported, not turned into an error: `sh -c` is
+        // refused by the sensitive-command guard, so run a script file.
+        fs::write(host.fixtures_root().join("exit3.sh"), "exit 3\n").expect("script");
+        let out = AgentBackend::execute_tool(
+            backend,
+            "run_command",
+            json!({"command": "sh exit3.sh"}),
+            &mut Vec::new(),
+        )
+        .expect("exit 3 is still a successful dispatch");
+        assert_eq!(out["exit_code"], 3);
+        assert_eq!(out["stdout"], "");
+
+        // A program that does not exist is a byte-exact I/O error.
+        let err = AgentBackend::execute_tool(
+            backend,
+            "run_command",
+            json!({"command": "/definitely-not-a-real-binary-xyz"}),
+            &mut Vec::new(),
+        )
+        .expect_err("missing program");
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "I/O at {}: failed to run command: No such file or directory (os error 2)",
+                host.fixtures_root().display()
+            )
+        );
+
+        // The sensitive-command guard is still in force on the agent path.
+        let err = AgentBackend::execute_tool(
+            backend,
+            "run_command",
+            json!({"command": "ssh host"}),
+            &mut Vec::new(),
+        )
+        .expect_err("sensitive command");
+        assert_eq!(
+            err.to_string(),
+            "invalid argument: blocked: command references sensitive operation (ssh)"
+        );
+
+        let err = AgentBackend::execute_tool(
+            backend,
+            "run_command",
+            json!({"command": ""}),
+            &mut Vec::new(),
+        )
+        .expect_err("empty command");
+        assert_eq!(
+            err.to_string(),
+            "invalid argument: run_command received an empty command string"
+        );
+    });
+}

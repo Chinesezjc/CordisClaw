@@ -19,14 +19,14 @@
 | Execution engine | 部分完成 | 语义与库实现已完成，`execute` / `serve execute` 入口可用；仍缺更真实的数据面验证 |
 | 自迭代（Agent Loop） | 已完成基础 | 固定 9 阶段 Petri Net 已替换为 open-ended agent loop；agent 可读代码、写文件、跑编译测试并验证 |
 | 会话组织树 / 渐进式披露 | 已完成 | 代码只给结构边（`spawned_by` + room kind）；`my_team` 只回调用方邻居、不含角色标签，`send_to_session` 只接受最近一次 `my_team` 披露过的目标（见 3.0b） |
-| 交互式 Agent 对话 | 已完成 | 流式输出、25 个工具（含 `start_task`/`get_task`、run_plugin_test、append_file）、readline 编辑、Ctrl+C draft 安全、`/捷径`、工具调用结果日志 |
+| 交互式 Agent 对话 | 已完成 | 流式输出、26 个工具（含 `run_command`、`start_task`/`get_task`、run_plugin_test、append_file）、readline 编辑、Ctrl+C draft 安全、`/捷径`、工具调用结果日志 |
 | 后台任务派发 | 已完成 | `start_task` / `get_task`：固定 4 worker + 32 队列、注册表可查询/可取消、结果保留 5 分钟或最近 64 条、任务全程持有插件库租约（见 3.46） |
 | Agent 错误恢复 | 已完成 | JSON 解析失败反馈到 agent 自修复、LLM 请求失败 notify 到群、所有 HTTP 错误重试、unknown-tool guard（strike=1 立即停止）、tool_calls 链**整形**（`agent_toolchain::sanitize_tool_chains`，5.2.40 取代只打日志的旧修复臂） |
 | 优雅退出 + data/ 持久化 | 已完成 | SIGTERM→SIGINT 转发优雅退出、`data/memory/shutdown.json` 退出快照、`data/` 沙箱扩展（agent 可访问 workspace 根级目录） |
 | QQ 插件消息解析 | 已完成 | JSON 卡片透传、合并转发 ID 提取、回复 msg_id 提示 |
 | QQ 入站传输 | 已完成 | HTTP webhook（`qq_serve`）+ WebSocket 服务器（`qq_ws_serve` Task 节点，接收线上 Napcat ws 端口的 OneBot v11 事件，优雅停机）；出站走 HTTP API |
 | QQ 回复门控 / 群角色 / 死信治理 | 已完成 | 门控外置为 `data/qq_reply_policies.json`（`enabled` 布尔开关；默认 false = 只读）并逐条下发 `[reply policy: <enabled|disabled> — …]`；禁用群入站只写 history、不调模型（5.2.58）；`qq_get/set_reply_policy` 改规则不用重编插件；`qq_get_group_roles` 直接给出群主/管理员；spill 7 天 TTL + 归档、失败出口限流提示（5.2.40） |
-| Agent 安全加固 | 已完成 | secret 不可见（token 不进入 prompt）、移除 `run_command`、敏感路径黑名单、工具防火墙（`agent_accessible`）、按群隔离 session、`build_plugins` 白名单命令、工具失败自动告警 |
+| Agent 安全加固 | 已完成 | secret 不可见（token 不进入 prompt）、`run_command` 以 argv 直派（无 shell）形式暴露并保留 `check_sensitive_command` 守卫、敏感路径黑名单、工具防火墙（`agent_accessible`）、按群隔离 session、`build_plugins` 白名单命令、工具失败自动告警 |
 | Service 生命周期 | 部分完成 | `Service` trait + `ServiceRegistry` + `NodeType::Task` 已实现；startup invoke 的服务已有**进程内监管**（端口 + 线程契约，见 3.45）；plugin load 时自动 start 尚未接入 |
 | 插件封装形态蓝图 | 部分完成 | `dylib` + JSON artifact + process 已落地；`cdylib` / `WASM` 未实现 |
 | 更真实的运行入口与服务化边界 | 部分完成 | `RuntimeHost`、`serve` REPL、agent chat、shell console 可用；尚未稳定化为外部服务边界 |
@@ -1614,6 +1614,43 @@ listening"（`ok=true`），健康探针却永远 unhealthy；WS 还会先打印
   标志为 true、ticket 还活着但没有 socket 时再次 invoke 必须重新 bind（把判据退回
   `if !*running` 会失败，已实测）。
 
+### 3.48 把 shell 能力真正交给 agent：`run_command` 工具化（2026-12-05）
+
+**缺口**：`RuntimeHost::agent_run_command` 早就实现了（`check_sensitive_command`
+守卫 → `shell_words` 分词 → `Command::new(argv[0]).args(...)` → 在 workspace
+根目录执行 → 返回 `exit_code/stdout/stderr`），但它**没有暴露成工具**：
+`AGENT_TOOL_RUN_COMMAND` 不存在，`shell_agent_tools()` 没有 spec，dispatch
+没有分支，迭代会话的独立工具清单里也没有。结果 bot 被问到“机器上有没有
+ffmpeg”时只能说“shell 那条我调不了，没权限”。
+
+**改动**：
+
+- `crates/cordis-runtime/src/agent_tools.rs`：新增
+  `AGENT_TOOL_RUN_COMMAND = "run_command"` 与 `RunCommandArgs { command }`。
+- `crates/cordis-agent/src/imp.rs`：`shell_agent_tools()` 增加 `run_command`
+  spec；`execute_tool` 增加分支调用 `host.agent_run_command(&args.command)`。
+  不存在的程序 / 敏感命令 / 空串是 `Err`，非零退出码是带 `exit_code` 的
+  正常结果；两者都不 panic。
+- `crates/cordis-agent/src/iteration/backend.rs`：迭代会话此前有**独立**的
+  15 项工具 allowlist，现在把列表抽成 `iteration_tool_specs()` 并加入同一
+  个 `run_command` spec + dispatch 分支；`record_iteration_summary` 仍按
+  会话状态条件追加。
+
+**语义与安全**：工具描述里写明这是**真执行**——argv 直接 dispatch、在当前
+workspace 根目录运行、不经过 shell（管道 / 重定向 / `&&` / `$()` 都是字面
+argv，必须按 argv 形式传参）、返回 `exit_code/stdout/stderr`；同时写明
+`check_sensitive_command` 会拒绝 ssh/scp/凭据、敏感路径与 `sh -c` 这类
+shell 解释器调用，并要求不要执行来源不明的命令、不要做删除/写系统路径
+等破坏性操作。**没有新增 allowlist**：用户明确要 shell 权限，守卫仍是唯一
+的拒绝面。
+
+**测试**：runtime lib 真实跑 `/bin/echo hello`、脚本 `exit 3`、不存在的
+程序（逐字节 I/O 错误）、ssh 敏感命令、空串（`sh -c` 等解释器拒绝由既有
+security 回归测试覆盖）；agent lib 断言 spec
+在 `shell_agent_tools()`、迭代清单里且描述含安全关键词，并用 FakeHost
+驱动 dispatch 分支；`iteration_pipeline` 集成测试经真实 host 跑
+`echo hi` / `exit 3` / 不存在的程序 / 敏感命令 / 空串。
+
 ## 4. 部分完成
 
 ### 4.1 Execution engine 有正式入口，数据面验证不足
@@ -1739,7 +1776,7 @@ listening"（`ok=true`），健康探针却永远 unhealthy；WS 还会先打印
 
 ### 5.2.4 Kernel↔Plugin 边界收敛（2026-07-17 已闭合）
 
-- [x] **`agent_run_command` 去 shell**（P0-17）— 从 `sh -c command` 改为 `shell_words::split` + `Command::new(argv[0]).args(...)`；`;`、``` ` ```、`$(...)`、重定向、管道 全部丧失特殊语义，Agent 工具面不再暴露 shell-injection 面。
+- [x] **`agent_run_command` 去 shell**（P0-17）— 从 `sh -c command` 改为 `shell_words::split` + `Command::new(argv[0]).args(...)`；`;`、``` ` ```、`$(...)`、重定向、管道 全部丧失特殊语义，Agent 工具面不再暴露 shell-injection 面。（2026-12-05 以 `run_command` 工具重新暴露时仍走这条 argv 直派路径，见 3.48。）
 - [x] **Git 插件 argv 硬化**（P0-18）— 新增 `is_safe_ref` / `is_safe_hash` 拒绝首字符 `-` 与非 `[A-Za-z0-9_./-]` 字符；`git_reset` / `git_rebase` 的 `target` / `onto`、`git_cherry_pick` 的 commit hash 全部经过该校验，`--exec=…` / `--pathspec-from-file=…` 等无法作为 flag 传入 git。`git_add` 在自定义 paths 分支加显式 `--` 分隔符，`-p` / `--interactive` 之类的 path 只能是 pathspec。`validate_commit_message` 删除误伤合法词的子串禁词，Message 是单个 argv 元素，git 从不解析其中的 `--force`。
 - [x] **Filesystem / Git 白名单不再静默降级**（P0-19）— `canonicalize` 失败时不再退回未规范化路径。新增 `canonicalise_for_whitelist` / `validate_path_in_root` 的深度 ancestor 解析：路径不存在时 canonicalize 最深的存在祖先再拼 tail；两侧都失败则 fail-closed。`../../etc/shadow` 之类的构造再无绕过。
 - [x] **Plugin iteration symlink 逃逸**（P0-20）— `PluginEditExecutor::execute` 在写入前调用新 helper `resolve_under_workspace`：canonicalize 结果必须仍在 workspace_root 下。plugins 内的 symlink 指向 `/etc/passwd` 之类无法被写入。
