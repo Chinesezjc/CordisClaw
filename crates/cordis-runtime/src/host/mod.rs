@@ -38,7 +38,7 @@ use crate::service::graph_registry::{
 };
 use crate::service::supervisor::{ServiceHealthStatus, ServiceRecord};
 use crate::service::tasks::{TaskPool, TaskStatus};
-use cordis_plugin_sdk::NodeType;
+use cordis_plugin_sdk::{NodeDoc, NodeType};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -122,6 +122,66 @@ impl RuntimeSnapshot {
                 plugin_path,
             })
             .collect()
+    }
+
+    /// What is callable right now, read straight from the registered manifest
+    /// metadata — **no dylib is opened**.
+    ///
+    /// Registration already carries each plugin's `PluginDocs`, so the answer
+    /// costs one read lock and no I/O. That property is the point: the list
+    /// must be safe to ask for on every turn, and an agent that asks "what can
+    /// I do?" must never pay a `dlopen` to find out.
+    ///
+    /// `full` controls the size of the answer. The default (`false`) lists
+    /// only nodes the agent may call, plus one count line per plugin; `true`
+    /// lists every declared node, including the ones the accessibility gate
+    /// would refuse.
+    pub fn capabilities(&self, full: bool) -> Capabilities {
+        let mut plugins: Vec<PluginCapabilities> = self
+            .plugin_registry
+            .iter()
+            .map(|(path, plugin)| {
+                let declared: &[NodeDoc] = plugin
+                    .docs
+                    .as_ref()
+                    .map(|docs| docs.nodes.as_slice())
+                    .unwrap_or(&[]);
+                let agent_accessible_node_count = declared
+                    .iter()
+                    .filter(|node| node.agent_accessible)
+                    .count();
+                let mut nodes: Vec<CapabilityNode> = declared
+                    .iter()
+                    .filter(|node| full || node.agent_accessible)
+                    .map(|node| CapabilityNode {
+                        id: node.id.clone(),
+                        agent_accessible: node.agent_accessible,
+                        summary: node.summary.trim().to_string(),
+                    })
+                    .collect();
+                // Callable first, then by id: the order is stable across boots
+                // so a model reading the list twice sees the same shape.
+                nodes.sort_by_key(|node| (!node.agent_accessible, node.id.clone()));
+                PluginCapabilities {
+                    path,
+                    loaded: plugin.loaded,
+                    pinned: plugin.pinned,
+                    node_count: declared.len(),
+                    agent_accessible_node_count,
+                    nodes,
+                }
+            })
+            .collect();
+        plugins.sort_by_key(|plugin| plugin.path.clone());
+        let counts = CapabilityCounts {
+            plugins: plugins.len(),
+            nodes: plugins.iter().map(|plugin| plugin.node_count).sum(),
+            agent_accessible_nodes: plugins
+                .iter()
+                .map(|plugin| plugin.agent_accessible_node_count)
+                .sum(),
+        };
+        Capabilities { plugins, counts }
     }
 
     pub fn invoke(
@@ -581,6 +641,50 @@ pub struct KernelStatus {
     /// Per-plugin `loaded` / `pinned` state, filled by `RuntimeHost`.
     #[serde(default)]
     pub plugins: Vec<PluginLifecycleStatus>,
+    /// What the agent can actually do, straight from the registered manifest.
+    /// Filled by `RuntimeHost`; the bare kernel has no registry to ask.
+    #[serde(default)]
+    pub capabilities: Capabilities,
+}
+
+/// One node in a plugin's capability list. `summary` is the one-sentence
+/// description from `docs/agent/interfaces.json`, or an empty string when the
+/// node has none.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CapabilityNode {
+    pub id: String,
+    pub agent_accessible: bool,
+    pub summary: String,
+}
+
+/// One plugin's contribution to [`Capabilities`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PluginCapabilities {
+    pub path: String,
+    pub loaded: bool,
+    pub pinned: bool,
+    /// Every node the plugin declares, including ones the agent may not call.
+    pub node_count: usize,
+    pub agent_accessible_node_count: usize,
+    /// Only callable nodes by default; every node when `full` was requested.
+    pub nodes: Vec<CapabilityNode>,
+}
+
+/// Totals over the whole registry, independent of whether `full` was asked
+/// for: the counts always describe the complete tree.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CapabilityCounts {
+    pub plugins: usize,
+    pub nodes: usize,
+    pub agent_accessible_nodes: usize,
+}
+
+/// The `capabilities` section of [`KernelStatus`]: the answer to "what can you
+/// do right now", as opposed to the error-driven "what went wrong".
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Capabilities {
+    pub plugins: Vec<PluginCapabilities>,
+    pub counts: CapabilityCounts,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

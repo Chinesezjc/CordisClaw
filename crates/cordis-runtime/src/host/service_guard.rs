@@ -148,11 +148,23 @@ impl RuntimeHost {
             .collect()
     }
 
-    /// `RuntimeKernel::status` plus the service array.
+    /// `RuntimeKernel::status` plus the service array, the per-plugin
+    /// lifecycle flags and the capability list (compact form).
     pub fn kernel_status(&self) -> KernelStatus {
+        self.kernel_status_with(false)
+    }
+
+    /// [`Self::kernel_status`] with control over the capability list size.
+    ///
+    /// `full` only affects `capabilities.plugins[].nodes`; `capabilities.counts`
+    /// always describes the complete registry, so the two forms agree on
+    /// totals.
+    pub fn kernel_status_with(&self, full_capabilities: bool) -> KernelStatus {
+        let snapshot = self.current_snapshot();
         let mut status = self.kernel.status();
         status.services = self.service_health();
-        status.plugins = self.current_snapshot().plugin_lifecycle_statuses();
+        status.plugins = snapshot.plugin_lifecycle_statuses();
+        status.capabilities = snapshot.capabilities(full_capabilities);
         status
     }
 

@@ -123,6 +123,7 @@ impl RuntimeKernel {
             // must not invent health it cannot observe.
             services: Vec::new(),
             plugins: Vec::new(),
+            capabilities: Capabilities::default(),
         }
     }
 

@@ -2310,8 +2310,8 @@ impl<'a, H: AgentToolHost + ?Sized> AgentBackend for RuntimeShellAgentBackend<'a
                 self.host.agent_list_nodes()
             }
             AGENT_TOOL_GET_KERNEL_STATUS => {
-                parse_tool_value_arguments::<EmptyArgs>(arguments, name)?;
-                self.host.agent_kernel_status()
+                let args = parse_tool_value_arguments::<KernelStatusArgs>(arguments, name)?;
+                self.host.agent_kernel_status(args.full)
             }
             AGENT_TOOL_GET_KERNEL_ISSUES => {
                 parse_tool_value_arguments::<EmptyArgs>(arguments, name)?;
@@ -3305,10 +3305,15 @@ fn shell_agent_tools() -> Vec<AgentToolSpec> {
         },
         AgentToolSpec {
             name: AGENT_TOOL_GET_KERNEL_STATUS,
-            description: "Get kernel status including plugin issue counts and blocked iteration counts.",
+            description: "Get kernel status, including a capabilities list: every registered plugin, whether it is loaded/pinned, and the nodes it exposes with their accessibility and one-line summary. Check this before saying you cannot do something. By default nodes you may not call are omitted; pass full=true to list them too.",
             parameters: json!({
                 "type": "object",
-                "properties": {},
+                "properties": {
+                    "full": {
+                        "type": "boolean",
+                        "description": "Also list nodes the agent may not call (default false)."
+                    }
+                },
                 "additionalProperties": false,
             }),
         },
@@ -4134,7 +4139,7 @@ mod tests {
             }))
         }
 
-        fn agent_kernel_status(&self) -> Result<Value, RuntimeError> {
+        fn agent_kernel_status(&self, _full: bool) -> Result<Value, RuntimeError> {
             Ok(json!({ "plugin_issue_count": 0 }))
         }
 

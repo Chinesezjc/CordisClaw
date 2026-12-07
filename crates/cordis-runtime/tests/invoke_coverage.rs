@@ -28,6 +28,7 @@ use cordis_runtime::core::models::{
     AbiFingerprint, ArtifactKind, PluginDocs, PluginExecution, PluginLoadResult,
     PluginUnavailableReason,
 };
+use cordis_runtime::agent_api::AgentToolHost;
 use cordis_runtime::host::{RuntimeHost, StartupInvocation};
 use cordis_runtime::plugin::artifact::sha256_file;
 use cordis_runtime::plugin::dynamic::{
@@ -2206,4 +2207,191 @@ fn supervisor_marks_a_service_failing_after_three_restarts() {
     );
 
     host.stop_service_supervisor();
+}
+
+
+// ---------------------------------------------------------------------------
+// `get_kernel_status` capabilities: manifest-only, never a dlopen.
+// ---------------------------------------------------------------------------
+
+fn copy_fixture_tree(source: &Path, target: &Path) {
+    std::fs::create_dir_all(target).expect("create copy target");
+    for entry in std::fs::read_dir(source).expect("read copy source") {
+        let entry = entry.expect("copy entry");
+        let from = entry.path();
+        let to = target.join(entry.file_name());
+        if from.is_dir() {
+            copy_fixture_tree(&from, &to);
+        } else {
+            std::fs::copy(&from, &to).expect("copy fixture file");
+        }
+    }
+}
+
+/// The status surface must answer "what can you do?" from the registered
+/// manifest alone: no dylib may be opened to build the list.
+#[test]
+fn kernel_status_capabilities_come_from_the_manifest_without_dlopen() {
+    let source = PluginInvoker::default_fixtures_root();
+    let temp = tempfile::TempDir::new().expect("tempdir");
+    copy_fixture_tree(&source.join("artifacts"), &temp.path().join("artifacts"));
+    for name in ["notify_handlers.json", "startup_invoke.json"] {
+        let from = source.join(name);
+        if from.exists() {
+            std::fs::copy(&from, temp.path().join(name)).expect("copy top-level fixture file");
+        }
+    }
+    let config = temp.path().join("config");
+    std::fs::create_dir_all(&config).expect("config dir");
+    std::fs::write(
+        config.join("runtime.yaml"),
+        format!(
+            "runtime:\n  snapshot_root: {}\n",
+            temp.path().join("snapshots").display()
+        ),
+    )
+    .expect("runtime.yaml");
+
+    let host = RuntimeHost::boot(temp.path()).expect("boot real fixtures");
+    let before_video_frames = plugin_load_count("vision");
+
+    // Call the real tool, not just the host method: this is the surface the
+    // agent sees when it asks "what can you do?".
+    let status =
+        AgentToolHost::agent_kernel_status(&host, false).expect("get_kernel_status tool");
+    let capabilities = &status["capabilities"];
+
+    // Plugins are sorted by path.
+    let paths: Vec<&str> = capabilities["plugins"]
+        .as_array()
+        .expect("plugins array")
+        .iter()
+        .map(|plugin| plugin["path"].as_str().expect("plugin path"))
+        .collect();
+    let mut sorted = paths.clone();
+    sorted.sort_unstable();
+    assert_eq!(paths, sorted);
+
+    // Counts describe the whole registry, not just the compact listing.
+    let snapshot = host.current_snapshot();
+    let mut nodes = 0;
+    let mut agent_accessible_nodes = 0;
+    for (_, registered) in snapshot.plugin_registry().iter() {
+        let docs = registered
+            .docs
+            .as_ref()
+            .expect("every fixture plugin carries docs");
+        nodes += docs.nodes.len();
+        agent_accessible_nodes += docs
+            .nodes
+            .iter()
+            .filter(|node| node.agent_accessible)
+            .count();
+    }
+    assert_eq!(
+        capabilities["counts"]["plugins"],
+        snapshot.plugin_registry().len()
+    );
+    assert_eq!(capabilities["counts"]["nodes"], nodes);
+    assert_eq!(
+        capabilities["counts"]["agent_accessible_nodes"],
+        agent_accessible_nodes
+    );
+
+    // The vision plugin is present and its video_frames node is callable.
+    let vision = capabilities["plugins"]
+        .as_array()
+        .expect("plugins array")
+        .iter()
+        .find(|plugin| plugin["path"] == "vision")
+        .expect("vision must be registered");
+    assert_eq!(vision["loaded"], false);
+    assert_eq!(vision["pinned"], false);
+    let video_frames = vision["nodes"]
+        .as_array()
+        .expect("vision nodes")
+        .iter()
+        .find(|node| node["id"] == "video_frames")
+        .expect("vision must expose video_frames");
+    assert_eq!(video_frames["agent_accessible"], true);
+    assert!(
+        video_frames["summary"]
+            .as_str()
+            .expect("summary is a string")
+            .contains("Sample 1-16 still frames"),
+        "summary should come from the docs: {video_frames}"
+    );
+
+    // Compact form: a node the agent may not call is not listed, while the
+    // per-plugin counts still describe the full declaration.
+    let filesystem = capabilities["plugins"]
+        .as_array()
+        .expect("plugins array")
+        .iter()
+        .find(|plugin| plugin["path"] == "filesystem")
+        .expect("filesystem must be registered");
+    let filesystem_docs = snapshot
+        .plugin_registry()
+        .get("filesystem")
+        .and_then(|registered| registered.docs)
+        .expect("filesystem docs");
+    assert_eq!(filesystem["node_count"], filesystem_docs.nodes.len());
+    assert_eq!(
+        filesystem["agent_accessible_node_count"],
+        filesystem_docs
+            .nodes
+            .iter()
+            .filter(|node| node.agent_accessible)
+            .count()
+    );
+    let compact_ids: Vec<&str> = filesystem["nodes"]
+        .as_array()
+        .expect("filesystem nodes")
+        .iter()
+        .map(|node| node["id"].as_str().expect("node id"))
+        .collect();
+    assert_eq!(
+        compact_ids.len(),
+        filesystem_docs
+            .nodes
+            .iter()
+            .filter(|node| node.agent_accessible)
+            .count()
+    );
+    assert!(!compact_ids.contains(&"fs_write"), "{compact_ids:?}");
+
+    // `full=true` lists the inaccessible node too, callable nodes first.
+    let full_status =
+        AgentToolHost::agent_kernel_status(&host, true).expect("get_kernel_status full");
+    let full = &full_status["capabilities"];
+    let filesystem_full = full["plugins"]
+        .as_array()
+        .expect("plugins array")
+        .iter()
+        .find(|plugin| plugin["path"] == "filesystem")
+        .expect("filesystem must be registered");
+    let full_nodes = filesystem_full["nodes"]
+        .as_array()
+        .expect("filesystem full nodes");
+    assert_eq!(full_nodes.len(), filesystem_docs.nodes.len());
+    assert!(full_nodes
+        .iter()
+        .any(|node| node["id"] == "fs_write" && node["agent_accessible"] == false));
+    let first_inaccessible = full_nodes
+        .iter()
+        .position(|node| node["agent_accessible"] == false)
+        .expect("fs_write is inaccessible");
+    assert!(full_nodes[..first_inaccessible]
+        .iter()
+        .all(|node| node["agent_accessible"] == true));
+    assert_eq!(full["counts"], capabilities["counts"]);
+
+    // Only the kernel's JSON builtin is resident; every dylib stayed closed.
+    for plugin in capabilities["plugins"].as_array().expect("plugins array") {
+        let path = plugin["path"].as_str().expect("plugin path");
+        let expected = path == "cordis";
+        assert_eq!(plugin["loaded"], expected, "{path} loaded={}", plugin["loaded"]);
+        assert_eq!(plugin["pinned"], false, "{path} must not be pinned");
+    }
+    assert_eq!(plugin_load_count("vision"), before_video_frames);
 }

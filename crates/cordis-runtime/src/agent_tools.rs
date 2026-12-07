@@ -336,9 +336,13 @@ impl AgentToolHost for RuntimeHost {
     }
 
     /// Host-level, not `kernel().status()`: only the host owns the service
-    /// supervisor, and `services` must be part of what the agent sees.
-    fn agent_kernel_status(&self) -> Result<Value, RuntimeError> {
-        to_json_value("kernel status", self.kernel_status())
+    /// supervisor and the plugin registry, and `services` / `capabilities`
+    /// must be part of what the agent sees.
+    ///
+    /// `full` is the one knob: the default list omits nodes the accessibility
+    /// gate would refuse, so the answer stays small enough to ask for often.
+    fn agent_kernel_status(&self, full: bool) -> Result<Value, RuntimeError> {
+        to_json_value("kernel status", self.kernel_status_with(full))
     }
 
     fn agent_kernel_issues(&self) -> Result<Value, RuntimeError> {
@@ -1342,6 +1346,13 @@ impl AgentToolHost for RuntimeHost {
 }
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq, Default)]
 pub struct EmptyArgs {}
+/// `get_kernel_status` 的入参：`full=true` 才列出 `agent_accessible=false`
+/// 的节点；默认只给可调用节点与每个插件的计数行，避免状态查询本身膨胀。
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq, Default)]
+pub struct KernelStatusArgs {
+    #[serde(default)]
+    pub full: bool,
+}
 #[derive(Debug, Clone, Deserialize, PartialEq)]
 pub struct InvokePluginArgs {
     pub plugin_path: String,

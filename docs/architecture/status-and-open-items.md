@@ -2,7 +2,7 @@
 
 ## 1. 判定口径
 
-- 本文基于当前仓库现状整理，最近更新：2026-12-05。
+- 本文基于当前仓库现状整理，最近更新：2026-12-07。
 - 历史规划蓝图已经吸收进 [design-blueprint.md](./design-blueprint.md)，因此本文结论来自三类证据的交叉比对：
   - 设计蓝图：[design-blueprint.md](./design-blueprint.md)
   - 架构文档：[system-overview.md](./system-overview.md)、[contracts-and-loading.md](./contracts-and-loading.md)、[runtime-semantics.md](./runtime-semantics.md)、[maintenance-guide.md](./maintenance-guide.md)
@@ -1650,6 +1650,43 @@ security 回归测试覆盖）；agent lib 断言 spec
 在 `shell_agent_tools()`、迭代清单里且描述含安全关键词，并用 FakeHost
 驱动 dispatch 分支；`iteration_pipeline` 集成测试经真实 host 跑
 `echo hi` / `exit 3` / 不存在的程序 / 敏感命令 / 空串。
+
+### 3.49 能力清单进 `get_kernel_status`，把"做不到"纳入复盘（2026-12-07）
+
+**缺口**：bot 总说"做不了 / 没有这个功能"，而没有一份"我现在能做什么"的
+清单可查。这一周的"做不了"里有三次是错的：`run_command` 已实现只是没接上、
+`video_frames` 节点早就在、迭代失败其实是 issue 劫持。说"不能"的成本远低于
+查证，所以它必须先看到一张清单，复盘再追问"说之前查过吗"。
+
+**改动**：
+
+- `crates/cordis-runtime/src/host/mod.rs`：`KernelStatus` 新增
+  `capabilities: {plugins: [{path, loaded, pinned, node_count,
+  agent_accessible_node_count, nodes: [{id, agent_accessible, summary}]}],
+  counts: {plugins, nodes, agent_accessible_nodes}}`。清单由
+  `RuntimeSnapshot::capabilities(full)` 从**已注册的 manifest 元数据**
+  （`RegisteredPlugin::docs`）生成：不 `dlopen`、不读盘、只拿一次读锁；
+  插件按 `path` 排序，节点按 `agent_accessible` 降序（可调用在前）再按 id
+  稳定排序，`summary` 取 docs 里的一句话（没有则空串）。
+- **体积控制**：默认 `full=false` 只列 `agent_accessible` 节点，并给每个插件
+  一行 `node_count` / `agent_accessible_node_count`；`counts` 始终描述完整
+  注册表。`full=true` 才列出被访问闸门拒绝的节点。
+- `RuntimeHost::kernel_status_with(full)` 填充该段（`kernel_status()` 是
+  `full=false` 的简写）；`agent_kernel_status(full)` / `get_kernel_status`
+  工具新增 `full` 参数（默认 false）。`serve` 的 `kernel status` 直接调用
+  `get_kernel_status` 工具，所以操作员看到的 JSON 与模型看到的一致。
+- `crates/cordis-runtime/src/selfcheck.rs`：`review_body` 新增"做不到"段落——
+  逐条追问**说之前查过吗**（`list_nodes`、`get_kernel_status`、`run_command`），
+  查过且确实没有就说查到什么，没查就说是错的；并声明"做不到"和"做得到"一样
+  是对世界的主张、需要证据。段落里给出本屏出现次数，并要求在 `changes` 里为
+  "反复说不能"给改法（`target` 为 `persona` 或 `memory`）。
+
+**测试**：`invoke_coverage` 用真实 fixtures 建 host，断言 `vision` 插件与
+`video_frames` 节点存在且 `agent_accessible=true`、counts 与注册表节点数一致、
+默认精简版不含 `filesystem::fs_write`、`full=true` 列出全部节点且可调用节点
+在前；同时断言所有 dylib 的 `loaded=false`、`plugin_load_count` 未变化
+（没有 `dlopen`）。selfcheck 单测用含三条"做不到"的假 exchange 驱动，断言
+提示词带上这段对话、次数与关键词。
 
 ## 4. 部分完成
 

@@ -1514,7 +1514,12 @@ fn handle_serve_command(
             println!("{}", serde_json::to_string(&report)?);
         }
         "kernel status" => {
-            println!("{}", serde_json::to_string(&host.kernel().status())?);
+            // Exactly the agent tool, so the operator sees the same JSON the
+            // model gets from `get_kernel_status` (services, plugins and the
+            // capability list included).
+            let status =
+                cordis_runtime::agent_api::AgentToolHost::agent_kernel_status(host, false)?;
+            println!("{}", serde_json::to_string(&status)?);
         }
         "kernel history" => {
             println!(

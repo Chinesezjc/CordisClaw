@@ -622,7 +622,7 @@ fn list_nodes_reports_every_registered_node() {
 #[serial]
 fn kernel_status_and_issues_serialise() {
     let (_temp, host) = empty_host();
-    let status = AgentToolHost::agent_kernel_status(&host).expect("status");
+    let status = AgentToolHost::agent_kernel_status(&host, false).expect("status");
     assert_eq!(
         status["workspace_root"],
         host.fixtures_root().display().to_string()
@@ -1418,6 +1418,19 @@ fn run_command_dispatches_an_argv_without_a_shell() {
 
 #[test]
 #[serial]
+fn run_command_reports_a_nonzero_exit_code() {
+    let (_temp, host) = empty_host();
+    // `sh -c 'exit 3'` is refused as a shell interpreter with a command flag,
+    // so run a script file instead: still a real process, still exit 3.
+    fs::write(host.fixtures_root().join("exit3.sh"), "exit 3\n").expect("script");
+    let value = AgentToolHost::agent_run_command(&host, "sh exit3.sh").expect("sh runs");
+    assert_eq!(value["exit_code"], 3);
+    assert_eq!(value["stdout"], "");
+    assert_eq!(value["stderr"], "");
+}
+
+#[test]
+#[serial]
 fn run_command_reports_tokenisation_and_spawn_failures() {
     let (_temp, host) = empty_host();
     let err = AgentToolHost::agent_run_command(&host, "unclosed 'quote").expect_err("quote");
@@ -1441,12 +1454,12 @@ fn run_command_reports_tokenisation_and_spawn_failures() {
 
     let err = AgentToolHost::agent_run_command(&host, "/definitely-not-a-real-binary-xyz")
         .expect_err("spawn failure");
-    assert!(
-        err.to_string().starts_with(&format!(
-            "I/O at {}: failed to run command: ",
+    assert_eq!(
+        err.to_string(),
+        format!(
+            "I/O at {}: failed to run command: No such file or directory (os error 2)",
             host.fixtures_root().display()
-        )),
-        "err={err}"
+        )
     );
 }
 

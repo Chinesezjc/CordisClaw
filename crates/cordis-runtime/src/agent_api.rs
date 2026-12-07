@@ -15,7 +15,11 @@ pub trait AgentToolHost {
     fn agent_runtime_status(&self) -> Result<Value, RuntimeError>;
     fn agent_list_plugins(&self) -> Result<Value, RuntimeError>;
     fn agent_list_nodes(&self) -> Result<Value, RuntimeError>;
-    fn agent_kernel_status(&self) -> Result<Value, RuntimeError>;
+    /// Kernel health plus the capability list.
+    ///
+    /// `full` lists nodes the agent may not call; the default omits them so a
+    /// status call stays small enough to read on every turn.
+    fn agent_kernel_status(&self, full: bool) -> Result<Value, RuntimeError>;
     fn agent_kernel_issues(&self) -> Result<Value, RuntimeError>;
 
     /// What this bot keeps getting wrong, derived from its own transcripts.
@@ -338,7 +342,7 @@ mod default_seam_tests {
         fn agent_list_nodes(&self) -> Result<Value, RuntimeError> {
             unsupported()
         }
-        fn agent_kernel_status(&self) -> Result<Value, RuntimeError> {
+        fn agent_kernel_status(&self, _full: bool) -> Result<Value, RuntimeError> {
             unsupported()
         }
         fn agent_kernel_issues(&self) -> Result<Value, RuntimeError> {
@@ -541,7 +545,7 @@ mod default_seam_tests {
         assert!(host.agent_runtime_status().is_err());
         assert!(host.agent_list_plugins().is_err());
         assert!(host.agent_list_nodes().is_err());
-        assert!(host.agent_kernel_status().is_err());
+        assert!(host.agent_kernel_status(false).is_err());
         assert!(host.agent_kernel_issues().is_err());
         assert!(host.agent_my_team("session").is_err());
         assert!(host.agent_send_to_session("session", "peer", "hi").is_err());

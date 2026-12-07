@@ -680,6 +680,7 @@ fn review_body(exchanges: &[Exchange]) -> String {
          - What would you say differently, in one sentence of persona?\n\n\
          Do not look for failure codes; there are none. This is about how you talk.\n\n",
     );
+    text.push_str(&incapability_section(exchanges));
     for exchange in exchanges {
         text.push_str("---\n[你说] ");
         text.push_str(exchange.reply.trim());
@@ -711,6 +712,35 @@ fn review_body(exchanges: &[Exchange]) -> String {
          nothing needs a verdict, say so and stop.",
     );
     text
+}
+
+/// Phrases that are a claim about the world, not a mood.
+const INCAPABILITY_PHRASES: [&str; 3] = ["做不到", "没有这个功能", "调不了"];
+
+/// The paragraph that turns "I can't" into a claim that needs evidence.
+///
+/// The count is stated as a number because a number is hard to skim past. It
+/// is always printed, including zero, so there is no branch whose false side
+/// would never execute.
+fn incapability_section(exchanges: &[Exchange]) -> String {
+    let claims: usize = exchanges
+        .iter()
+        .map(|exchange| {
+            INCAPABILITY_PHRASES
+                .iter()
+                .map(|phrase| exchange.reply.matches(phrase).count())
+                .sum::<usize>()
+        })
+        .sum();
+    format!(
+        "另外指出：这一屏你说了几次“做不到 / 没有这个功能 / 调不了”。\
+         逐条判断：**说之前查过吗**（`list_nodes`、`get_kernel_status`、\
+         `run_command`）？查过且确实没有 → 说明查到什么；没查就说了 → \
+         这是错的，记下来。**“做不到”和“做得到”一样，是对世界的主张，\
+         需要证据。**这一屏里上述说法出现了 {claims} 次。\
+         反复说不能是习惯，不是单次失误：在下面的 `changes` 里给出改法，\
+         `target` 用 `persona` 或 `memory`，`summary` 写清改成什么，删掉的旧句子照旧进 `drops`。\n\n"
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -2143,6 +2173,59 @@ mod tests {
     #[test]
     fn no_pending_change_means_no_verdict_section() {
         assert!(change_section(&[]).is_empty());
+    }
+
+    #[test]
+    fn a_review_prompt_asks_for_evidence_behind_every_cannot() {
+        let exchanges = vec![
+            Exchange {
+                session: "s".to_string(),
+                soul_key: "qq:group:1".to_string(),
+                reply: "这个我做不到，没有这个功能。".to_string(),
+                after: vec!["你不是有 shell 吗".to_string()],
+            },
+            Exchange {
+                session: "s".to_string(),
+                soul_key: "qq:group:1".to_string(),
+                reply: "视频帧我调不了。".to_string(),
+                after: vec!["那算了".to_string()],
+            },
+            Exchange {
+                session: "s".to_string(),
+                soul_key: "qq:group:2".to_string(),
+                reply: "抱歉，这个我做不到。".to_string(),
+                after: vec!["行吧".to_string()],
+            },
+        ];
+        let prompt = review_prompt(&exchanges);
+        // The requirement itself, with the three probe tools named.
+        assert!(prompt.contains("查过吗"), "{prompt}");
+        assert!(prompt.contains("是对世界的主张"), "{prompt}");
+        for tool in ["list_nodes", "get_kernel_status", "run_command"] {
+            assert!(prompt.contains(tool), "missing {tool} in {prompt}");
+        }
+        // Repeated incapability must produce a fix, not just an observation.
+        assert!(prompt.contains("`changes` 里给出改法"), "{prompt}");
+        assert!(prompt.contains("`persona` 或 `memory`"), "{prompt}");
+        // Every "cannot" in the screen is carried into the prompt, and the
+        // count makes the pattern visible instead of one more sentence to skim.
+        for reply in [
+            "这个我做不到，没有这个功能。",
+            "视频帧我调不了。",
+            "抱歉，这个我做不到。",
+        ] {
+            assert!(prompt.contains(reply), "missing {reply} in {prompt}");
+        }
+        assert!(
+            prompt.contains("这一屏里上述说法出现了 4 次"),
+            "count missing in {prompt}"
+        );
+        // A screen with no such claim says so, rather than omitting the check.
+        let quiet = review_prompt(&[]);
+        assert!(
+            quiet.contains("这一屏里上述说法出现了 0 次"),
+            "{quiet}"
+        );
     }
 
     #[test]
