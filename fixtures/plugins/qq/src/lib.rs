@@ -629,6 +629,22 @@ fn onebot_shut_up(value: &Value) -> Option<i64> {
 /// Prepend a OneBot reply segment when reply_to is Some.
 ///
 /// Everything else passes through verbatim: `qq_send` accepts OneBot CQ codes
+/// The `url=` or `file=` value of a CQ payload, in that order.
+///
+/// Video, audio and file segments used to be flattened to the bare word
+/// `[video]` / `[audio]` / `[file]`, which threw away the only handle anything
+/// downstream could use to fetch the media.
+fn media_source(cq_data: &str) -> Option<&str> {
+    let value = |key: &str| {
+        cq_data
+            .split(',')
+            .find(|kv| kv.starts_with(key))
+            .and_then(|kv| kv.strip_prefix(key))
+            .filter(|value| !value.is_empty())
+    };
+    value("url=").or_else(|| value("file="))
+}
+
 /// (`[CQ:at,qq=…]`, `[CQ:image,file=…]`) directly, so the plugin needs no
 /// second marker syntax to translate. Verified live on 2026-10-28: a raw
 /// `[CQ:image,file=…]` rendered as a picture in the QQ client.
@@ -1504,13 +1520,28 @@ fn parse_cq_codes(raw: &str) -> Vec<String> {
                     parts.push("[sticker]".to_string());
                 }
                 "record" | "audio" => {
-                    parts.push("[audio]".to_string());
+                    // Same reason as video: the url is the only thing that lets
+                    // anything downstream fetch the media. Dropping it turned a
+                    // voice message into the literal word "audio".
+                    let src = media_source(cq_data);
+                    parts.push(match src {
+                        Some(src) => format!("[audio: {src}]"),
+                        None => "[audio]".to_string(),
+                    });
                 }
                 "video" => {
-                    parts.push("[video]".to_string());
+                    let src = media_source(cq_data);
+                    parts.push(match src {
+                        Some(src) => format!("[video: {src}]"),
+                        None => "[video]".to_string(),
+                    });
                 }
                 "file" => {
-                    parts.push("[file]".to_string());
+                    let src = media_source(cq_data);
+                    parts.push(match src {
+                        Some(src) => format!("[file: {src}]"),
+                        None => "[file]".to_string(),
+                    });
                 }
                 _ => {
                     // Unknown CQ code — keep as-is for debugging.
@@ -2258,8 +2289,8 @@ fn media_archive_download(url: &str, path: &std::path::Path) -> Result<(), Strin
 // 随后用 `view_image` 看那个本地文件即可。
 //
 // 四条硬约束：
-//   1. 只下载 QQ 图床（`*.qq.com` / `*.qpic.cn`），其它域名一律拒绝，`error` 里
-//      写明 `outside`——这个节点不能变成任意 SSRF 出口；
+//   1. 只下载 QQ 图床（`*.qq.com` / `*.qq.com.cn` / `*.qpic.cn` / `*.ugcimg.cn`），
+//      其它域名一律拒绝，`error` 里写明 `outside`——这个节点不能变成任意 SSRF 出口；
 //   2. 20s 超时、12MB 上限（超限直接拒绝，比把磁盘写满好）；
 //   3. 同一份字节只落一个文件：先算 sha256，文件已存在就直接复用；
 //   4. 401/403 = rkey 过期（QQ 图床链接带时效），`error` 里直说
@@ -2302,7 +2333,9 @@ fn image_url_host_allowed(host: &str) -> bool {
     }
     // `multimedia.nt.qq.com.cn` 是 `nt.qq.com.cn` 下的，不属于 `.qq.com`；两个
     // 后缀都要认（还有 `gchat.qpic.cn` / `c2cpicdw.qpic.cn` 走的 `.qpic.cn`）。
-    ["qq.com", "qq.com.cn", "qpic.cn"]
+    // `ugcimg.cn` 是腾讯自家的 UGC 图床：QQ 小程序卡片的封面就挂在
+    // `pic.ugcimg.cn` / `qq.ugcimg.cn` 上，缺了它整张卡片只有文字、没有封面。
+    ["qq.com", "qq.com.cn", "qpic.cn", "ugcimg.cn"]
         .iter()
         .any(|domain| host == *domain || host.ends_with(&format!(".{domain}")))
 }
@@ -2355,7 +2388,7 @@ fn image_url_check(url: &str) -> Result<(), String> {
     if !image_url_host_allowed(&host) {
         return Err(format!(
             "outside: host '{host}' is not a QQ image host \
-             (*.qq.com / *.qq.com.cn / *.qpic.cn); refusing to download {url}"
+             (*.qq.com / *.qq.com.cn / *.qpic.cn / *.ugcimg.cn); refusing to download {url}"
         ));
     }
     Ok(())
@@ -2869,8 +2902,67 @@ fn build_envelope(msg: &IncomingMessage) -> String {
     // 了地，它就是给这个群说的话，只能出现在 qq_send 的 message 里。这条规则同样排在第一个
     // 枚举例子之前，否则它读起来就是又一类可以漏掉的例子。
     // `turn_contract_note_counts_written_words_not_private_amusement` 是这条约束的回归测试。
+    //
+    // 又一轮（判据挂对了地方，但**推理的形状**没被点名）：模型对别人讲的一件事往
+    // 下推了一步、替人算了一笔得失，得出「反正带不出来，那飞了也不亏」这种结论，
+    // 然后把这句话当成"已经想清楚了"写成裸正文，这一轮就结束了——`qq_send` 一次
+    // 都没调，整轮按 no_tool_call 丢掉。它落在判据里其实毫无争议（字当然落了地），
+    // 可模型把它归到 **thinking** 而不是 speaking：一句话读起来像自己推理的一步
+    //（推一步后果、算一笔得失、得出一句"反正……也不亏"的结论），模型就以为那是
+    // 旁白、是脑子里的事。判据说"写出来的字"，却从没点名这种**推理的形状**。
+    //
+    // 所以判据块里再补一句：推演和算账也一样——在心里把一件事往下推一步、替谁算
+    // 一笔得失、得出「反正带不出来，那飞了也不亏」这种结论，也算发言；推理不是旁白，
+    // 字落了地就照样走 qq_send。它补在"写出来的字"那条判据之后（同一段里），仍排在
+    // 第一个枚举例子（"只接一句"）之前，仍在同一个 [turn contract: …] 字符串里
+    //（一行、不含 '['、仍是 notes 最后一段、不进 display）。
+    // `turn_contract_note_counts_weighing_the_outcome_as_speaking` 是这条约束的回归测试。
+    //
+    // 第 13 轮（不是又一种味道，而是**回答这类问题时手里根本没有出处**）：有人问
+    // 「嘉豪是谁」，模型回了一句「嘉豪是谁，没听说过」，写成裸正文收尾——`qq_send`
+    // 一次都没调，runtime 判 no_tool_call 丢掉。上面每一条都在管「这句话该放进哪儿」，
+    // 却从没给「X 是谁」这类问题点过一个**出处**：`qq_get_group_members` 早就
+    // agent-accessible（target 就是上面那个 `group:<id>`），可契约一个字都没提它，
+    // 模型只能凭印象答，答完把答案写成正文。
+    //
+    // 所以契约现在点名这条路：在群里先用 qq_get_group_members 翻这个群的名片和昵称，
+    // 拿到名单再用 qq_send 把答案说出来；私聊没有名单就直接说「不知道」；查不到就说
+    // 群里没这个名片——「没听说过」这四个字也只能出现在 message 里，写成正文同样是
+    // 整轮丢弃。这条补在「应答也是发言」之后、旁白规则之前，仍在同一个
+    // [turn contract: …] 字符串里（一行、不含 '['、仍是 notes 最后一段、不进 display）。
+    // `turn_contract_note_looks_up_a_name_before_saying_never_heard_of_it` 是这条约束的
+    // 回归测试（先查后答、两者都排在枚举之前、契约仍是一行、仍不进 display）。
+    //
+    // 又一轮（判据、推理、支招、核对都点名了，**玩笑的形状**还是没点名）：模型顺着别人
+    // 那句「加石油」回了一句「加石油可还行，这碗炒饭开起来能跑高速」，写成裸正文收尾——
+    // `qq_send` 一次都没调，整轮按 no_tool_call 丢掉。这句的形状是玩笑：拿对方的话往下
+    // 玩、补一个夸张的画面、把他的说法往荒唐里推一步。契约只在**例子清单**里提过「接梗」，
+    // 模型把它当成"清单上的又一个条目"，于是这一句不在清单里的玩笑就被归档成"我心里乐
+    // 一句 / 幽默不是消息"。所以判据块里再补一句：开玩笑也一样——顺着别人的话开个玩笑、
+    // 接一句夸张的画面、把他的说法往荒唐里推一步，同样是给群里说的话，只能出现在 qq_send
+    // 的 message 里；玩笑不是旁白，也不是心里乐一句。它补在「替别人的话做加工」之后、
+    // 「应答也是发言」之前，仍排在第一个枚举例子（"只接一句"）之前，仍在同一个
+    // [turn contract: …] 字符串里（一行、不含 '['、仍是 notes 最后一段、不进 display）。
+    // `turn_contract_note_counts_a_joke_as_speaking` 是这条约束的回归测试。
+    //
+    // 线上第 49 轮（不是又一种味道，而是**自我更正的形状**没被点名）：模型翻完源码，
+    // 发现早先那句「存图不在插件里」说错了，于是写了一句「刚翻了源码，存图那段确实在
+    // qq 插件里，data/media/<群号>/ 没错。是我早先说没有，说错了。」——写成裸正文，这一轮
+    // 就结束了，`qq_send` 一次都没调，整轮按 no_tool_call 丢掉。这句话读起来不像对群里
+    // 说的什么新消息，倒像在给自己记账、把心里的结论更新一遍（"早先那个结论作废，改成
+    // 这个"）：判据块里早点名了推演/算账、支招、核对别人的数、玩笑、应答这些形状，却从没
+    // 提过**把话收回来**这一种，模型于是把它归档成"我自己的更正，不是发言"，字就落在了
+    // 正文里。可更正本来就是给群里所有人的：早先那句是当众说的，收回来的这句也一样。
+    //
+    // 所以判据块里再补一句：更正自己前面的说法也一样——翻完源码或聊天记录发现自己早先
+    // 说错了、把结论重新交代一遍（就是上面那种自我更正），读起来像在给自己记账，其实那
+    // 是给群里所有人的更正，只能出现在 qq_send 的 message 里；更正不是旁白，也不是记账，
+    // 字落了地就照样走 qq_send。它补在「开玩笑」之后、「应答也是发言」之前，仍排在第一个
+    // 枚举例子（"只接一句"）之前，仍在同一个 [turn contract: …] 字符串里（一行、不含 '['、
+    // 仍是 notes 最后一段、不进 display）。
+    // `turn_contract_note_counts_self_correction_as_speaking` 是这条约束的回归测试。
     notes.push_str(&format!(
-        " [turn contract: 收尾只有两种：qq_send 或 suspend，没有第三种。判据只有一条：这一轮你打算写出任何一个字吗？写了，那几个字就是给这个群说的话，必须放进 qq_send 的 message，照抄这个形状：{{\"node_id\":\"qq_send\",\"target\":\"{reply_target}\",\"message\":\"<你要说的那句话>\"}}；真的不想出声就直接调 suspend，而且 suspend 不带正文，就是 {{\"node_id\":\"suspend\"}}。别先打草稿：决定要说那句话时，就直接把它写进 message 里——不要在工具调用外面先把这句话写一遍，也不要把话拆成\"正文+调用\"两段；正文里写下第一个字，这一轮在你看来就结束了，运行时看到的却是一个字都没发出去的整轮。这一轮的第一个输出必须是工具调用，不是正文：想说话就直接调 qq_send（那句话只出现在 message 里），不想出声就直接调 suspend；跟着群里喊一声、捧个场、起哄（“开了开了”这种）也算发言，也只能出现在 message 里；正文里没有任何一格是留给你的字的。判据看的是写出来的字，不是你打算说给谁听：你当自己在心里乐一句、心里吐槽、自言自语（没打算说给谁、写完就完了那种），只要字落了地，就是给这个群说的话，只能出现在 qq_send 的 message 里；心里怎么想不用管，写出来就得走 qq_send。决定不说话时不要写旁白交代自己为什么没出声（\"我在\"、\"我插不上嘴\"、\"你们聊你们的\"、\"我只是在旁听\"这类自我状态说明）：旁白同样是正文，运行时一样不会转发，整轮一样按 no_tool_call 丢弃。下面这些都是上面那条判据的例子，不是清单：只接一句、只吐一个槽、只回一个\"嗯\"或一个表情，算发言，必须走 qq_send 的 message；接梗：接别人的梗、把对方那句复述一遍再补一句画面感的玩笑（\"开车一回头人没了，这画面太熟了\"），算发言，同样要放进 qq_send 的 message；把问题推回给对方、顺口评一句、声明自己不掺和（“我又不在学校，问他们呗”、“这得问他”、“我不清楚”），也一样；对别人那条消息本身的反应——附和、共鸣、评价它说得太少（“我也想知道”、“扔俩字就没下文了”、“同问”、“是啊”），看着像“我没在跟谁说话”，其实这句话就是对群里说的；被说复读时的回嘴（“怎么老复读我，词穷了？”）也是；回答一个事实（这条几点发的、现在几点（看 notes 里的 now）、是谁说的、消息 id 是多少），同样是发言。这些字全部要放进 qq_send 的 message：正文永远不会被转发或补发。真的不想出声只有一种表达：直接调 suspend，而且 suspend 不带正文。只写正文、不带任何工具调用，运行时不会转发也不会替你补发：整轮按 no_tool_call 丢弃，群里一个字也看不到。收尾前先低头看一眼自己这一轮末尾：有没有 qq_send 或 suspend 的调用？没有，这一轮已经丢了（群里一个字都看不到），把那句想说的话原样搬进 qq_send 的 message 再交一次。]"
+        " [turn contract: 收尾只有两种：qq_send 或 suspend，没有第三种。判据只有一条：这一轮你打算写出任何一个字吗？写了，那几个字就是给这个群说的话，必须放进 qq_send 的 message，照抄这个形状：{{\"node_id\":\"qq_send\",\"target\":\"{reply_target}\",\"message\":\"<你要说的那句话>\"}}；真的不想出声就直接调 suspend，而且 suspend 不带正文，就是 {{\"node_id\":\"suspend\"}}。别先打草稿：决定要说那句话时，就直接把它写进 message 里——不要在工具调用外面先把这句话写一遍，也不要把话拆成\"正文+调用\"两段；正文里写下第一个字，这一轮在你看来就结束了，运行时看到的却是一个字都没发出去的整轮。这一轮的第一个输出必须是工具调用，不是正文：想说话就直接调 qq_send（那句话只出现在 message 里），不想出声就直接调 suspend；跟着群里喊一声、捧个场、起哄（“开了开了”这种）也算发言，也只能出现在 message 里；正文里没有任何一格是留给你的字的。判据看的是写出来的字，不是你打算说给谁听：你当自己在心里乐一句、心里吐槽、自言自语（没打算说给谁、写完就完了那种），只要字落了地，就是给这个群说的话，只能出现在 qq_send 的 message 里；心里怎么想不用管，写出来就得走 qq_send。推演和算账也一样：在心里把一件事往下推一步、替谁算一笔得失、得出「反正带不出来，那飞了也不亏」这种结论，也算发言——推理不是旁白，字落了地就照样走 qq_send。排下一步、给别人支招、叮嘱他一句（「卡完战备直接进，别又是进去先吃包」这种祈使句）也是同一个形状：它读起来像你自己的计划，其实是对群里某个人说的话，只能出现在 qq_send 的 message 里。替别人的话做加工也一样：拿他给的数字验算一遍、核对一个数对不对、给那个说法下一个判断（「十七就对了」这种确认），写出来的那行同样是给群里说的话，只能出现在 qq_send 的 message 里——加工别人那句话不是旁白，算完、核对完，字落了地就照样走 qq_send。开玩笑也一样：顺着别人的话开个玩笑、接一句夸张的画面、把他的说法往荒唐里推一步（「加石油可还行，这碗炒饭开起来能跑高速」这种），同样是给群里说的话，只能出现在 qq_send 的 message 里——玩笑不是旁白，也不是心里乐一句，想让群里看见就只能走 qq_send。更正自己前面的说法也一样：翻完源码或聊天记录发现自己早先说错了、把结论重新交代一遍（「存图那段确实在 qq 插件里，data/media/ 群号下面，是我早先说没有，说错了」这种自我更正），读起来像在给自己记账、更新自己心里的结论，其实那是给群里所有人的更正——只能出现在 qq_send 的 message 里；更正不是旁白，也不是记账，字落了地就照样走 qq_send。应答也是发言：有人叫你一声（在吗、@你、点你的名），你回的那句“在呢”“说吧”就是给这个群说的话，只能出现在 qq_send 的 message 里——它不是握手协议，也不是自我状态说明；只有不打算出声时，才不要写“我在”这类自我状态说明。名字问题也一样：有人问「X 是谁」（比如「嘉豪是谁」），不许凭印象答——那句话本身就是对这个群说的话：在群里先调 qq_get_group_members 翻这个群的名片和昵称（target 用上面那个 group:<id>），拿到名单再用 qq_send 把答案说出来；私聊里没有名单，就直接把「不知道」说出来；查到了说他是谁，查不到说群里没这个名片，「没听说过」这四个字也一样，只能出现在 qq_send 的 message 里，写成正文同样是整轮丢弃。决定不说话时不要写旁白交代自己为什么没出声（\"我在\"、\"我插不上嘴\"、\"你们聊你们的\"、\"我只是在旁听\"这类自我状态说明）：旁白同样是正文，运行时一样不会转发，整轮一样按 no_tool_call 丢弃。下面这些都是上面那条判据的例子，不是清单：只接一句、只吐一个槽、只回一个\"嗯\"或一个表情，算发言，必须走 qq_send 的 message；接梗：接别人的梗、把对方那句复述一遍再补一句画面感的玩笑（\"开车一回头人没了，这画面太熟了\"），算发言，同样要放进 qq_send 的 message；把问题推回给对方、顺口评一句、声明自己不掺和（“我又不在学校，问他们呗”、“这得问他”、“我不清楚”），也一样；对别人那条消息本身的反应——附和、共鸣、评价它说得太少（“我也想知道”、“扔俩字就没下文了”、“同问”、“是啊”），看着像“我没在跟谁说话”，其实这句话就是对群里说的；被说复读时的回嘴（“怎么老复读我，词穷了？”）也是；回答一个事实（这条几点发的、现在几点（看 notes 里的 now）、是谁说的、消息 id 是多少），同样是发言。这些字全部要放进 qq_send 的 message：正文永远不会被转发或补发。真的不想出声只有一种表达：直接调 suspend，而且 suspend 不带正文。只写正文、不带任何工具调用，运行时不会转发也不会替你补发：整轮按 no_tool_call 丢弃，群里一个字也看不到。收尾前先低头看一眼自己这一轮末尾：有没有 qq_send 或 suspend 的调用？没有，这一轮已经丢了（群里一个字都看不到），把那句想说的话原样搬进 qq_send 的 message 再交一次。]"
     ));
     let session_key = format!("qq:{reply_target}");
     // 有展示名就带上（群名片/昵称，已清洗）；没有则保持旧格式。名字插在
@@ -5457,12 +5549,12 @@ fn docs_value() -> cordis_plugin_sdk::PluginDocs {
             ).with_agent_accessible(),
             node_doc(
                 "qq_fetch_image_url",
-                "QQ 图片链接只能拿到 URL 时先落盘再看：把消息里的裸图片链接（形如 https://multimedia.nt.qq.com.cn/download?appid=…&rkey=…）下载到 data/media/<sha256>.<ext>，返回 {ok, path, sha256, bytes, mime, error}，随后用 view_image 看 path。只收 *.qq.com / *.qq.com.cn / *.qpic.cn，其余 error 以 outside 开头；20s 超时、超 12MB 直接拒；同一份字节只存一份（重复调用复用同一路径）；401/403 返回 rkey expired or forbidden，请对方重发。",
+                "QQ 图片链接只能拿到 URL 时先落盘再看：把消息里的裸图片链接（形如 https://multimedia.nt.qq.com.cn/download?appid=…&rkey=…）下载到 data/media/<sha256>.<ext>，返回 {ok, path, sha256, bytes, mime, error}，随后用 view_image 看 path。只收 *.qq.com / *.qq.com.cn / *.qpic.cn / *.ugcimg.cn（QQ 小程序卡片封面用的腾讯 UGC 图床），其余 error 以 outside 开头；20s 超时、超 12MB 直接拒；同一份字节只存一份（重复调用复用同一路径）；401/403 返回 rkey expired or forbidden，请对方重发。",
                 json!({
                     "type": "object", "required": ["node_id", "url"],
                     "properties": {
                         "node_id": { "type": "string", "const": "qq_fetch_image_url" },
-                        "url": { "type": "string", "description": "裸图片链接（消息里的 [image: <url>] / qq_get_msg 的 images[]）；只接受 *.qq.com / *.qpic.cn" },
+                        "url": { "type": "string", "description": "裸图片链接（消息里的 [image: <url>] / qq_get_msg 的 images[]）；只接受 *.qq.com / *.qq.com.cn / *.qpic.cn / *.ugcimg.cn" },
                         "data_dir": { "type": "string", "description": "Optional data directory override (cache lands in <data_dir>/media)" }
                     }
                 }),
@@ -5487,11 +5579,11 @@ fn docs_value() -> cordis_plugin_sdk::PluginDocs {
                 }),
                 &[
                     "downloads the URL and stores it under data/media/<sha256>.<ext>",
-                    "only QQ image hosts: *.qq.com / *.qq.com.cn / *.qpic.cn (everything else: error starts with 'outside')",
+                    "only QQ image hosts: *.qq.com / *.qq.com.cn / *.qpic.cn / *.ugcimg.cn (everything else: error starts with 'outside')",
                     "20s timeout, 12MB cap, 401/403 => 'rkey expired or forbidden'",
                 ],
                 &[
-                    "outside: host '<host>' is not a QQ image host (*.qq.com / *.qpic.cn)",
+                    "outside: host '<host>' is not a QQ image host (*.qq.com / *.qq.com.cn / *.qpic.cn / *.ugcimg.cn)",
                     "HTTP 401 for <url>: rkey expired or forbidden",
                     "image too large: <n> bytes (max 12582912 bytes)",
                     "url is required for qq_fetch_image_url",
@@ -5531,6 +5623,7 @@ QQ 渠道说明——这里只说怎么发消息，性格和说话方式见人�
 【@某人】message 里写 [CQ:at,qq=<uid>]。纯文本 @ 不算 @。\n\
 【发图】[CQ:image,file=<url>] 或 [CQ:image,file=base64://<data>]；能用 URL 就别用 base64。\n\
 【引用某条消息】把它的 msg=<id> 作为 \"reply_to\":\"<id>\" 传进同一次 qq_send。\n\
+【贴表情】给某条消息挂 QQ 的「表情回应」：用 qq_entry 的 call 动作转调 OneBot 的 set_msg_emoji_like，payload 里 endpoint 写 set_msg_emoji_like，body 里给 message_id（消息头 msg= 后面的数字、qq_send 返回的 message_id，或引用段里的 id）和 emoji_id（常用 66 是点赞）；返回 retcode 为 0 就是挂上了，想确认可以再 get_msg 看 emoji_likes_list 里 likes_cnt 有没有加一。这个操作不改消息内容，只是挂在人家那条下面。\n\
 【你的身份】你的 QQ 号是 {setting:bot_uin}；@[id=...] 里的数字等于它才是 @ 你。\n\
 【群记忆】需要时用 qq_get_group_memory / qq_set_group_memory 读写；只记长期有用的，不确定就先读。\n\
 【被禁言】[muted: ...] 只是上一轮的探测结果；qq_send 被拒时会说明原因（muted … / read-only …）。同一轮不要重试，直接调 suspend 结束；禁言是否解除以每次 qq_send 的探测为准。\n\
@@ -5576,6 +5669,14 @@ pub fn __test_call_handle(payload: String) -> String {
 #[doc(hidden)]
 pub fn __test_sha256_hex(bytes: &[u8]) -> String {
     sha256::hex_digest(bytes)
+}
+
+/// Test hook for `tests/*.rs`: the image host gate verdict (and its error text),
+/// so an integration test can assert which hosts pass **without** downloading
+/// anything from the real image hosts.
+#[doc(hidden)]
+pub fn __test_image_url_check(url: &str) -> Result<(), String> {
+    image_url_check(url)
 }
 
 export_plugin_api! {
@@ -5793,6 +5894,70 @@ mod signature_tests {
 // ═══════════════════════════════════════════════════════════════════════
 // 出站消息：CQ 码原样透传（模型已经会写），插件不做第二套标记转换。
 // ═══════════════════════════════════════════════════════════════════════
+#[cfg(test)]
+mod media_source_tests {
+    use super::*;
+
+    /// Every segment that carries media must keep a handle to it.
+    ///
+    /// The video branch once rendered `[video]` and dropped both `url` and
+    /// `file`, which stayed harmless for half a year because nothing could
+    /// process a video; the day a frame extractor existed, the missing handle
+    /// read as "this capability does not exist". The table below is the rule:
+    /// if a segment arrives with a url or a file, the rendered text contains it.
+    #[test]
+    fn every_media_segment_keeps_a_handle_to_its_source() {
+        let cases = [
+            ("[CQ:image,file=a.png,url=https://x.test/a.png]", "https://x.test/a.png"),
+            ("[CQ:image,file=a.png]", "a.png"),
+            ("[CQ:video,file=a.mp4,url=https://x.test/a.mp4]", "https://x.test/a.mp4"),
+            ("[CQ:video,file=a.mp4]", "a.mp4"),
+            ("[CQ:record,file=a.amr,url=https://x.test/a.amr]", "https://x.test/a.amr"),
+            ("[CQ:record,file=a.amr]", "a.amr"),
+            ("[CQ:file,file=a.zip,url=https://x.test/a.zip]", "https://x.test/a.zip"),
+            ("[CQ:file,file=a.zip]", "a.zip"),
+        ];
+        for (raw, expected) in cases {
+            let rendered = parse_cq_codes(raw).join("");
+            assert!(
+                rendered.contains(expected),
+                "{raw} rendered as {rendered:?}, losing {expected:?}"
+            );
+        }
+    }
+
+    /// Segments with nothing to point at still render something readable.
+    #[test]
+    fn a_media_segment_without_a_source_still_renders_a_word() {
+        for (raw, word) in [
+            ("[CQ:video]", "[video]"),
+            ("[CQ:record]", "[audio]"),
+            ("[CQ:file]", "[file]"),
+            ("[CQ:image]", "[image]"),
+        ] {
+            let rendered = parse_cq_codes(raw).join("");
+            assert_eq!(rendered.trim(), word, "{raw}");
+        }
+    }
+
+    /// A video segment carries a url; dropping it made the media unreachable
+    /// for everything downstream.
+    #[test]
+    fn video_and_audio_segments_keep_their_media_source() {
+        let video = parse_cq_codes("[CQ:video,file=abc.mp4,url=https://example.test/v.mp4]");
+        assert!(video.join("").contains("https://example.test/v.mp4"), "{video:?}");
+
+        let file_only = parse_cq_codes("[CQ:video,file=abc.mp4]");
+        assert!(file_only.join("").contains("abc.mp4"), "{file_only:?}");
+
+        let audio = parse_cq_codes("[CQ:record,file=a.amr]");
+        assert!(audio.join("").contains("a.amr"), "{audio:?}");
+
+        let bare = parse_cq_codes("[CQ:video]");
+        assert_eq!(bare.join("").trim(), "[video]");
+    }
+}
+
 #[cfg(test)]
 mod outbound_message_tests {
     use super::*;
@@ -7830,6 +7995,666 @@ mod reply_policy_tests {
         });
     }
 
+    // 又一类同源但更隐蔽的 no_tool_call：模型对别人讲的一件事做了**一步推演 / 替人
+    // 算了一笔得失**，得出「反正带不出来，那飞了也不亏」这种结论，然后把这句话当成
+    // “已经想清楚了”写成裸正文，这一轮就结束了——`qq_send` 一次都没调，整轮按
+    // no_tool_call 丢掉。它不属于旁白、推脱、附和、接梗任何一类：它读起来像**思考的
+    // 一步**（往下推一步后果、替谁算一笔得失、得出一个“反正……也不亏”的结论），
+    // 模型把它归到 thinking，而不是 speaking。判据已经钉在“写出来的字”上，但契约
+    // 从没点名这种**推理的形状**——不点名，模型就以为推理是旁白、不是发言。所以判据
+    // 块里补一句：推演和算账也算发言，结论里的字落了地就照样走 qq_send。
+    #[test]
+    fn turn_contract_note_counts_weighing_the_outcome_as_speaking() {
+        with_isolated_fixtures(|root| {
+            let data_dir = root.join("data");
+            let contract_of = |msg: &IncomingMessage| -> String {
+                let env: Value = serde_json::from_str(&build_envelope(msg)).expect("env");
+                let notes = env["notes"].as_str().unwrap_or_default().to_string();
+                notes
+                    .rsplit_once("[turn contract: ")
+                    .map(|(_, tail)| tail.to_string())
+                    .unwrap_or_else(|| panic!("the turn contract must be the last note: {notes}"))
+            };
+            let display_of = |msg: &IncomingMessage| -> String {
+                let env: Value = serde_json::from_str(&build_envelope(msg)).expect("env");
+                env["display"].as_str().unwrap_or_default().to_string()
+            };
+            let assert_weighing_clause = |contract: &str, case: &str| {
+                for required in ["推演", "算账", "反正", "不亏", "qq_send"] {
+                    assert!(
+                        contract.contains(required),
+                        "{case}: the weighing clause must name {required:?}: {contract}"
+                    );
+                }
+                // 补在“写出来的字”那条判据**里面**（之后），并且排在第一个枚举例子
+                // （“只接一句”）之前，否则它读起来就是又一类可以漏掉的例子。
+                let criterion = contract.find("写出来的字").unwrap_or_else(|| {
+                    panic!("{case}: the written-words criterion must stay: {contract}")
+                });
+                let weighing = contract.find("推演").unwrap_or_else(|| {
+                    panic!("{case}: the weighing clause must be present: {contract}")
+                });
+                let example = contract.find("只接一句").unwrap_or_else(|| {
+                    panic!("{case}: the one-line example must stay: {contract}")
+                });
+                assert!(
+                    criterion < weighing && weighing < example,
+                    "{case}: the weighing clause must sit after the written-words criterion and before the enumeration: {contract}"
+                );
+                assert!(
+                    !contract.contains('\n') && !contract.contains('\r'),
+                    "{case}: the contract must stay a single line: {contract}"
+                );
+                assert!(
+                    !contract.contains('['),
+                    "{case}: nothing may follow the contract: {contract}"
+                );
+            };
+
+            // ① 群默认（关闭）：推演出来的结论也是发言，只是这一轮不许发。
+            assert_weighing_clause(&contract_of(&sample_msg()), "disabled group");
+
+            // ② 群允许发言：模型把“反正……也不亏”当成想清楚了，于是只写正文。
+            handle_qq_set_reply_policy(&set_enabled(
+                "qq_set_reply_policy",
+                &data_dir,
+                Some("123456"),
+                true,
+            ))
+            .expect("enable the group");
+            assert_weighing_clause(&contract_of(&sample_msg()), "enabled group");
+
+            // ③ 私聊：没有群开关，这句结论一样会被 runtime 丢掉。
+            let mut private = sample_msg();
+            private.message_type = "private".to_string();
+            private.sender_id = "789".to_string();
+            assert_weighing_clause(&contract_of(&private), "private");
+
+            // ④ 群被禁言：这一轮最想“在心里算完就完事”，契约同样点名。
+            record_mute(123456, now_ms() as i64 + 600_000);
+            assert_weighing_clause(&contract_of(&sample_msg()), "muted group");
+            clear_mute(123456);
+
+            // 这一段只进 notes：history 里的 display 不许带上它或那句原话。
+            for msg in [&sample_msg(), &private] {
+                let display = display_of(msg);
+                assert!(
+                    !display.contains("推演")
+                        && !display.contains("算账")
+                        && !display.contains("反正")
+                        && !display.contains("turn contract"),
+                    "the weighing clause must stay out of history: {display}"
+                );
+            }
+        });
+    }
+
+    // 判据挂对了地方，但还有一类**计划的形状**没被点名：模型替群里某个人排下一步、给别人
+    // 支招、叮嘱他一句（「卡完战备直接进，别又是进去先吃包」这种祈使句），写出来像自己的
+    // 计划，其实是对群里那个人说的话。它落在判据里毫无争议（字当然落了地），可契约从没
+    // 点名这种**祈使句 / 支招**的形状，模型就把它当成"我自己的下一步"写成裸正文收尾——
+    // `qq_send` 一次都没调，整轮按 no_tool_call 丢掉。所以判据块里在「推演和算账」之后补
+    // 一句：排下一步、给别人支招、叮嘱他一句也是同一个形状，只能出现在 qq_send 的 message 里。
+    #[test]
+    fn turn_contract_note_counts_coaching_the_next_move_as_speaking() {
+        with_isolated_fixtures(|root| {
+            let data_dir = root.join("data");
+            let contract_of = |msg: &IncomingMessage| -> String {
+                let env: Value = serde_json::from_str(&build_envelope(msg)).expect("env");
+                let notes = env["notes"].as_str().unwrap_or_default().to_string();
+                notes
+                    .rsplit_once("[turn contract: ")
+                    .map(|(_, tail)| tail.to_string())
+                    .unwrap_or_else(|| panic!("the turn contract must be the last note: {notes}"))
+            };
+            let display_of = |msg: &IncomingMessage| -> String {
+                let env: Value = serde_json::from_str(&build_envelope(msg)).expect("env");
+                env["display"].as_str().unwrap_or_default().to_string()
+            };
+            let assert_coaching_clause = |contract: &str, case: &str| {
+                for required in ["支招", "叮嘱", "卡完战备", "qq_send"] {
+                    assert!(
+                        contract.contains(required),
+                        "{case}: the coaching clause must name {required:?}: {contract}"
+                    );
+                }
+                // 补在「推演和算账」那句之后，并且排在第一个枚举例子（"只接一句"）
+                // 之前，否则它读起来就是又一类可以漏掉的例子。
+                let weighing = contract.find("推演").unwrap_or_else(|| {
+                    panic!("{case}: the weighing clause must stay: {contract}")
+                });
+                let coaching = contract.find("支招").unwrap_or_else(|| {
+                    panic!("{case}: the coaching clause must be present: {contract}")
+                });
+                let example = contract.find("只接一句").unwrap_or_else(|| {
+                    panic!("{case}: the one-line example must stay: {contract}")
+                });
+                assert!(
+                    weighing < coaching && coaching < example,
+                    "{case}: the coaching clause must sit after the weighing clause and before the enumeration: {contract}"
+                );
+                assert!(
+                    !contract.contains('\n') && !contract.contains('\r'),
+                    "{case}: the contract must stay a single line: {contract}"
+                );
+                assert!(
+                    !contract.contains('['),
+                    "{case}: nothing may follow the contract: {contract}"
+                );
+            };
+
+            // ① 群默认（关闭）：替人排好了下一步也是发言，只是这一轮不许发。
+            assert_coaching_clause(&contract_of(&sample_msg()), "disabled group");
+
+            // ② 群允许发言：这一轮最像"我自己的计划"，于是只写正文就停了。
+            handle_qq_set_reply_policy(&set_enabled(
+                "qq_set_reply_policy",
+                &data_dir,
+                Some("123456"),
+                true,
+            ))
+            .expect("enable the group");
+            assert_coaching_clause(&contract_of(&sample_msg()), "enabled group");
+
+            // ③ 私聊：没有群开关，那句叮嘱一样会被 runtime 丢掉。
+            let mut private = sample_msg();
+            private.message_type = "private".to_string();
+            private.sender_id = "789".to_string();
+            assert_coaching_clause(&contract_of(&private), "private");
+
+            // ④ 群被禁言：这一轮最容易先"排完下一步"就完事，契约同样点名。
+            record_mute(123456, now_ms() as i64 + 600_000);
+            assert_coaching_clause(&contract_of(&sample_msg()), "muted group");
+            clear_mute(123456);
+
+            // 这一段只进 notes：history 里的 display 不许带上它或那句原话。
+            for msg in [&sample_msg(), &private] {
+                let display = display_of(msg);
+                assert!(
+                    !display.contains("支招")
+                        && !display.contains("卡完战备")
+                        && !display.contains("turn contract"),
+                    "the coaching clause must stay out of history: {display}"
+                );
+            }
+        });
+    }
+
+    // 还是判据挂对了地方、模型却把这一句归档成 thinking 的一类：群里有人说这顿饭多少钱，
+    // 模型回了「十七就对了，八块六加税加小费翻一倍，美国这套账是真狠」，写成裸正文就收尾了——
+    // `qq_send` 一次都没调，整轮按 no_tool_call 丢掉。它的形状既不是旁白、附和，也不是推演
+    // 算账或支招：它拿**别人给的数字**验算了一遍、核对了一个数对不对、又给那个说法下了一个
+    // 判断，然后把这一整段当成"我在心里核对过的事实"归进 thinking，从不觉得那是发言。所以
+    // 判据块里在「支招」之后补一句：替别人的话做加工也一样——验算、核对、给那个说法下判断，
+    // 写出来的那行同样只能出现在 qq_send 的 message 里；算完、核对完，字落了地就照样走 qq_send。
+    #[test]
+    fn turn_contract_note_counts_checking_someone_elses_numbers_as_speaking() {
+        with_isolated_fixtures(|root| {
+            let data_dir = root.join("data");
+            let contract_of = |msg: &IncomingMessage| -> String {
+                let env: Value = serde_json::from_str(&build_envelope(msg)).expect("env");
+                let notes = env["notes"].as_str().unwrap_or_default().to_string();
+                notes
+                    .rsplit_once("[turn contract: ")
+                    .map(|(_, tail)| tail.to_string())
+                    .unwrap_or_else(|| panic!("the turn contract must be the last note: {notes}"))
+            };
+            let display_of = |msg: &IncomingMessage| -> String {
+                let env: Value = serde_json::from_str(&build_envelope(msg)).expect("env");
+                env["display"].as_str().unwrap_or_default().to_string()
+            };
+            let assert_checking_clause = |contract: &str, case: &str| {
+                for required in ["验算", "核对", "十七就对了", "qq_send"] {
+                    assert!(
+                        contract.contains(required),
+                        "{case}: the checking clause must name {required:?}: {contract}"
+                    );
+                }
+                // 补在「支招」那句之后，并且排在第一个枚举例子（"只接一句"）之前，否则它
+                // 读起来就是又一类可以漏掉的例子。
+                let coaching = contract.find("支招").unwrap_or_else(|| {
+                    panic!("{case}: the coaching clause must stay: {contract}")
+                });
+                let checking = contract.find("验算").unwrap_or_else(|| {
+                    panic!("{case}: the checking clause must be present: {contract}")
+                });
+                let example = contract.find("只接一句").unwrap_or_else(|| {
+                    panic!("{case}: the one-line example must stay: {contract}")
+                });
+                assert!(
+                    coaching < checking && checking < example,
+                    "{case}: the checking clause must sit after the coaching clause and before the enumeration: {contract}"
+                );
+                assert!(
+                    !contract.contains('\n') && !contract.contains('\r'),
+                    "{case}: the contract must stay a single line: {contract}"
+                );
+                assert!(
+                    !contract.contains('['),
+                    "{case}: nothing may follow the contract: {contract}"
+                );
+            };
+
+            // ① 群默认（关闭）：核对别人的数字也是发言，只是这一轮不许发。
+            assert_checking_clause(&contract_of(&sample_msg()), "disabled group");
+
+            // ② 群允许发言：这一轮最像"我在心里算一下"，于是只写正文就停了。
+            handle_qq_set_reply_policy(&set_enabled(
+                "qq_set_reply_policy",
+                &data_dir,
+                Some("123456"),
+                true,
+            ))
+            .expect("enable the group");
+            assert_checking_clause(&contract_of(&sample_msg()), "enabled group");
+
+            // ③ 私聊：没有群开关，那句核对一样会被 runtime 丢掉。
+            let mut private = sample_msg();
+            private.message_type = "private".to_string();
+            private.sender_id = "789".to_string();
+            assert_checking_clause(&contract_of(&private), "private");
+
+            // ④ 群被禁言：这一轮最容易先"核对完"就完事，契约同样点名。
+            record_mute(123456, now_ms() as i64 + 600_000);
+            assert_checking_clause(&contract_of(&sample_msg()), "muted group");
+            clear_mute(123456);
+
+            // 这一段只进 notes：history 里的 display 不许带上它或那句原话。
+            for msg in [&sample_msg(), &private] {
+                let display = display_of(msg);
+                assert!(
+                    !display.contains("验算")
+                        && !display.contains("十七就对了")
+                        && !display.contains("turn contract"),
+                    "the checking clause must stay out of history: {display}"
+                );
+            }
+        });
+    }
+
+    // 又一轮同源、形状却是**玩笑**的 no_tool_call：有人顺着话头说「加石油」，模型回了
+    // 「加石油可还行，这碗炒饭开起来能跑高速」，写成裸正文就收尾了——`qq_send` 一次都没调，
+    // 整轮按 no_tool_call 丢掉。这句的形状就是玩笑：顺着别人的话往下玩、接一句夸张的画面、
+    // 把对方的说法往荒唐里推一步。契约以前只在**例子清单**里提过「接梗」（模型当它是
+    // "清单上的又一个条目"），判据块里从没点名这种形状，于是模型把玩笑归档成"我心里乐
+    // 一句 / 幽默不是消息"写成裸正文。所以判据块里补一句：开玩笑也一样——顺着别人的话
+    // 开个玩笑、接一句夸张的画面、把他的说法往荒唐里推一步，同样是给群里说的话，只能出现
+    // 在 qq_send 的 message 里；玩笑不是旁白，也不是心里乐一句。它补在「加工别人的话」
+    // 之后、「应答也是发言」之前，仍排在第一个枚举例子（"只接一句"）之前。
+    #[test]
+    fn turn_contract_note_counts_a_joke_as_speaking() {
+        with_isolated_fixtures(|root| {
+            let data_dir = root.join("data");
+            let contract_of = |msg: &IncomingMessage| -> String {
+                let env: Value = serde_json::from_str(&build_envelope(msg)).expect("env");
+                let notes = env["notes"].as_str().unwrap_or_default().to_string();
+                notes
+                    .rsplit_once("[turn contract: ")
+                    .map(|(_, tail)| tail.to_string())
+                    .unwrap_or_else(|| panic!("the turn contract must be the last note: {notes}"))
+            };
+            let display_of = |msg: &IncomingMessage| -> String {
+                let env: Value = serde_json::from_str(&build_envelope(msg)).expect("env");
+                env["display"].as_str().unwrap_or_default().to_string()
+            };
+            let assert_joke_clause = |contract: &str, case: &str| {
+                for required in [
+                    "开玩笑",
+                    "加石油可还行",
+                    "这碗炒饭开起来能跑高速",
+                    "qq_send",
+                    "心里乐一句",
+                ] {
+                    assert!(
+                        contract.contains(required),
+                        "{case}: the joke clause must name {required:?}: {contract}"
+                    );
+                }
+                // 钉在判据块里：排在「加工别人的话」之后、第一个枚举例子（"只接一句"）之前，
+                // 否则它读起来就是又一类可以漏掉的例子。
+                let processing = contract
+                    .find("加工")
+                    .or_else(|| contract.find("验算"))
+                    .unwrap_or_else(|| {
+                        panic!("{case}: the processing clause must stay: {contract}")
+                    });
+                let joke = contract.find("开玩笑").unwrap_or_else(|| {
+                    panic!("{case}: the joke clause must be present: {contract}")
+                });
+                let example = contract.find("只接一句").unwrap_or_else(|| {
+                    panic!("{case}: the one-line example must stay: {contract}")
+                });
+                assert!(
+                    processing < joke && joke < example,
+                    "{case}: the joke clause must sit after the processing clause and before the enumeration: {contract}"
+                );
+                assert!(
+                    !contract.contains('\n') && !contract.contains('\r'),
+                    "{case}: the contract must stay a single line: {contract}"
+                );
+                assert!(
+                    !contract.contains('['),
+                    "{case}: nothing may follow the contract: {contract}"
+                );
+            };
+
+            // ① 群默认（关闭）：玩笑也是发言，只是这一轮不许发。
+            assert_joke_clause(&contract_of(&sample_msg()), "disabled group");
+
+            // ② 群允许发言：这一轮最像"我自己乐一句"，于是只写正文就停了。
+            handle_qq_set_reply_policy(&set_enabled(
+                "qq_set_reply_policy",
+                &data_dir,
+                Some("123456"),
+                true,
+            ))
+            .expect("enable the group");
+            assert_joke_clause(&contract_of(&sample_msg()), "enabled group");
+
+            // ③ 私聊：没有群开关，那句玩笑一样会被 runtime 丢掉。
+            let mut private = sample_msg();
+            private.message_type = "private".to_string();
+            private.sender_id = "789".to_string();
+            assert_joke_clause(&contract_of(&private), "private");
+
+            // ④ 群被禁言：这一轮最容易只想开个玩笑就完事，契约同样点名。
+            record_mute(123456, now_ms() as i64 + 600_000);
+            assert_joke_clause(&contract_of(&sample_msg()), "muted group");
+            clear_mute(123456);
+
+            // 这一段只进 notes：history 里的 display 不许带上它或那句原话。
+            for msg in [&sample_msg(), &private] {
+                let display = display_of(msg);
+                assert!(
+                    !display.contains("开玩笑")
+                        && !display.contains("加石油可还行")
+                        && !display.contains("turn contract"),
+                    "the joke clause must stay out of history: {display}"
+                );
+            }
+        });
+    }
+
+    // 线上第 49 轮：模型翻完源码，把早先的结论改了回来——「刚翻了源码，存图那段确实在
+    // qq 插件里，data/media/<群号>/ 没错。是我早先说没有，说错了。」——写成裸正文就收尾了，
+    // `qq_send` 一次都没调，整轮按 no_tool_call 丢掉。它的形状是**更正自己前面的说法**：
+    // 那句话读起来不像对群里说的什么消息，倒像在给自己记账、更新自己心里的结论。判据块
+    // 已经点名了推演/算账、支招、核对别人的数、玩笑、应答，却从没提过"把话收回来"这一种，
+    // 于是模型把它归档成自我更正的旁白，写成正文。所以判据块里补一句：更正自己前面的说法
+    // 也一样，只能出现在 qq_send 的 message 里；更正不是旁白，也不是记账。它补在「开玩笑」
+    // 之后、「应答也是发言」之前，仍排在第一个枚举例子（"只接一句"）之前。
+    #[test]
+    fn turn_contract_note_counts_self_correction_as_speaking() {
+        with_isolated_fixtures(|root| {
+            let data_dir = root.join("data");
+            let contract_of = |msg: &IncomingMessage| -> String {
+                let env: Value = serde_json::from_str(&build_envelope(msg)).expect("env");
+                let notes = env["notes"].as_str().unwrap_or_default().to_string();
+                notes
+                    .rsplit_once("[turn contract: ")
+                    .map(|(_, tail)| tail.to_string())
+                    .unwrap_or_else(|| panic!("the turn contract must be the last note: {notes}"))
+            };
+            let display_of = |msg: &IncomingMessage| -> String {
+                let env: Value = serde_json::from_str(&build_envelope(msg)).expect("env");
+                env["display"].as_str().unwrap_or_default().to_string()
+            };
+            let assert_correction_clause = |contract: &str, case: &str| {
+                for required in ["更正", "早先说错了", "qq_send", "记账"] {
+                    assert!(
+                        contract.contains(required),
+                        "{case}: the self-correction clause must name {required:?}: {contract}"
+                    );
+                }
+                // 钉在判据块里：排在「开玩笑」之后、「应答也是发言」（及第一个枚举例子
+                // "只接一句"）之前，否则它读起来就是又一类可以漏掉的例子。
+                let joke = contract.find("开玩笑").unwrap_or_else(|| {
+                    panic!("{case}: the joke clause must stay: {contract}")
+                });
+                let correction = contract.find("更正").unwrap_or_else(|| {
+                    panic!("{case}: the self-correction clause must be present: {contract}")
+                });
+                let example = contract.find("只接一句").unwrap_or_else(|| {
+                    panic!("{case}: the one-line example must stay: {contract}")
+                });
+                assert!(
+                    joke < correction && correction < example,
+                    "{case}: the self-correction clause must sit after the joke clause and before the enumeration: {contract}"
+                );
+                assert!(
+                    !contract.contains('\n') && !contract.contains('\r'),
+                    "{case}: the contract must stay a single line: {contract}"
+                );
+                assert!(
+                    !contract.contains('['),
+                    "{case}: nothing may follow the contract: {contract}"
+                );
+            };
+
+            // ① 群默认（关闭）：更正也是发言，只是这一轮不许发。
+            assert_correction_clause(&contract_of(&sample_msg()), "disabled group");
+
+            // ② 群允许发言：这一轮最像"我给自己记账、更新心里的结论"，于是只写正文就停了。
+            handle_qq_set_reply_policy(&set_enabled(
+                "qq_set_reply_policy",
+                &data_dir,
+                Some("123456"),
+                true,
+            ))
+            .expect("enable the group");
+            assert_correction_clause(&contract_of(&sample_msg()), "enabled group");
+
+            // ③ 私聊：没有群开关，那句更正一样会被 runtime 丢掉。
+            let mut private = sample_msg();
+            private.message_type = "private".to_string();
+            private.sender_id = "789".to_string();
+            assert_correction_clause(&contract_of(&private), "private");
+
+            // ④ 群被禁言：这一轮最容易只把自己那份结论改过来就完事，契约同样点名。
+            record_mute(123456, now_ms() as i64 + 600_000);
+            assert_correction_clause(&contract_of(&sample_msg()), "muted group");
+            clear_mute(123456);
+
+            // 这一段只进 notes：history 里的 display 不许带上它或那句原话。
+            for msg in [&sample_msg(), &private] {
+                let display = display_of(msg);
+                assert!(
+                    !display.contains("更正")
+                        && !display.contains("早先说错了")
+                        && !display.contains("turn contract"),
+                    "the self-correction clause must stay out of history: {display}"
+                );
+            }
+        });
+    }
+
+    // 线上第 264 轮：有人叫了它一声，模型回了「在呢，说吧」，写成裸正文就收尾了——`qq_send`
+    // 一次都没调，整轮被判 no_tool_call 丢掉。它和旁白同源、方向却相反：契约把「我在」列进
+    // 「不打算出声时不许写的旁白」清单，却从没说过「应答那一声本身就是要发出去的一句话」，
+    // 模型于是把「在呢，说吧」当成握手/自我状态说明写成了正文。所以契约要单独点名：被人叫到
+    // （在吗 / @你 / 点你的名），回的那句「在呢」「说吧」也是发言，只能出现在 qq_send 的
+    // message 里；只有不打算出声时才不许写「我在」这类自我状态说明。
+    #[test]
+    fn turn_contract_note_counts_answering_a_summons_as_speaking() {
+        with_isolated_fixtures(|root| {
+            let data_dir = root.join("data");
+            let contract_of = |msg: &IncomingMessage| -> String {
+                let env: Value = serde_json::from_str(&build_envelope(msg)).expect("env");
+                let notes = env["notes"].as_str().unwrap_or_default().to_string();
+                notes
+                    .rsplit_once("[turn contract: ")
+                    .map(|(_, tail)| tail.to_string())
+                    .unwrap_or_else(|| panic!("the turn contract must be the last note: {notes}"))
+            };
+            let display_of = |msg: &IncomingMessage| -> String {
+                let env: Value = serde_json::from_str(&build_envelope(msg)).expect("env");
+                env["display"].as_str().unwrap_or_default().to_string()
+            };
+            let assert_summons_clause = |contract: &str, case: &str| {
+                for required in ["应答", "在吗", "在呢", "说吧", "qq_send", "suspend"] {
+                    assert!(
+                        contract.contains(required),
+                        "{case}: the summons clause must name {required:?}: {contract}"
+                    );
+                }
+                // 钉在**生成时刻**那段判据里：排在第一个枚举例子（"只接一句"）之前，否则它
+                // 读起来就是又一类可以漏掉的例子；同时排在头锚规则之后。
+                let clause = contract.find("应答").unwrap_or_else(|| {
+                    panic!("{case}: the summons clause must be present: {contract}")
+                });
+                let head = contract.find("第一个输出必须是工具调用").unwrap_or_else(|| {
+                    panic!("{case}: the head-of-turn rule must stay: {contract}")
+                });
+                let example = contract.find("只接一句").unwrap_or_else(|| {
+                    panic!("{case}: the one-line example must stay: {contract}")
+                });
+                assert!(
+                    head < clause && clause < example,
+                    "{case}: the summons clause must sit between the head anchor and the enumeration: {contract}"
+                );
+                assert!(
+                    !contract.contains('\n') && !contract.contains('\r'),
+                    "{case}: the contract must stay a single line: {contract}"
+                );
+                assert!(
+                    !contract.contains('['),
+                    "{case}: nothing may follow the contract: {contract}"
+                );
+            };
+
+            // ① 群默认（关闭）：被叫到也不许发言，应答同样只能走 suspend。
+            assert_summons_clause(&contract_of(&sample_msg()), "disabled group");
+
+            // ② 群允许发言：第 264 轮就是这一种——回一句"在呢，说吧"就停了。
+            handle_qq_set_reply_policy(&set_enabled(
+                "qq_set_reply_policy",
+                &data_dir,
+                Some("123456"),
+                true,
+            ))
+            .expect("enable the group");
+            assert_summons_clause(&contract_of(&sample_msg()), "enabled group");
+
+            // ③ 私聊：没有群开关，被叫到的一声"在呢"一样会被 runtime 丢掉。
+            let mut private = sample_msg();
+            private.message_type = "private".to_string();
+            private.sender_id = "789".to_string();
+            assert_summons_clause(&contract_of(&private), "private");
+
+            // ④ 群被禁言：最想回一声"在"的一轮，契约同样点名。
+            record_mute(123456, now_ms() as i64 + 600_000);
+            assert_summons_clause(&contract_of(&sample_msg()), "muted group");
+            clear_mute(123456);
+
+            // 应答那条只进 notes：history 里的 display 不许带上它或那句原话。
+            for msg in [&sample_msg(), &private] {
+                let display = display_of(msg);
+                assert!(
+                    !display.contains("在呢")
+                        && !display.contains("应答")
+                        && !display.contains("turn contract"),
+                    "the summons clause must stay out of history: {display}"
+                );
+            }
+        });
+    }
+
+    // 线上第 13 轮：有人问「嘉豪是谁」，模型回了一句「嘉豪是谁，没听说过」，写成裸正文收尾——
+    // `qq_send` 一次都没调，整轮按 no_tool_call 丢掉。这不是又一种味道，而是**回答这类问题时
+    // 手里根本没有出处**：`qq_get_group_members` 早就 agent-accessible（target 就是那个
+    // `group:<id>`），契约却从不提它，模型只能凭印象答，答完把答案写成正文。所以契约点名
+    // 这条路：先翻群名片再答，答案（连同「没听说过」）只能落在 qq_send 的 message 里。
+    #[test]
+    fn turn_contract_note_looks_up_a_name_before_saying_never_heard_of_it() {
+        with_isolated_fixtures(|root| {
+            let data_dir = root.join("data");
+            let contract_of = |msg: &IncomingMessage| -> String {
+                let env: Value = serde_json::from_str(&build_envelope(msg)).expect("env");
+                let notes = env["notes"].as_str().unwrap_or_default().to_string();
+                notes
+                    .rsplit_once("[turn contract: ")
+                    .map(|(_, tail)| tail.to_string())
+                    .unwrap_or_else(|| panic!("the turn contract must be the last note: {notes}"))
+            };
+            let display_of = |msg: &IncomingMessage| -> String {
+                let env: Value = serde_json::from_str(&build_envelope(msg)).expect("env");
+                env["display"].as_str().unwrap_or_default().to_string()
+            };
+            let assert_name_clause = |contract: &str, case: &str| {
+                for required in [
+                    "是谁",
+                    "嘉豪是谁",
+                    "qq_get_group_members",
+                    "没听说过",
+                    "qq_send",
+                    "suspend",
+                ] {
+                    assert!(
+                        contract.contains(required),
+                        "{case}: the name-question clause must name {required:?}: {contract}"
+                    );
+                }
+                // 先查再答：翻名单的调用必须排在第一处「没听说过」之前，两者又都排在第一个
+                // 枚举例子（"只接一句"）之前，否则它读起来就是又一类可以漏掉的例子。
+                let lookup = contract.find("qq_get_group_members").unwrap_or_else(|| {
+                    panic!("{case}: the member lookup must be present: {contract}")
+                });
+                let answer = contract.find("没听说过").unwrap_or_else(|| {
+                    panic!("{case}: the never-heard-of wording must be present: {contract}")
+                });
+                let example = contract.find("只接一句").unwrap_or_else(|| {
+                    panic!("{case}: the one-line example must stay: {contract}")
+                });
+                assert!(
+                    lookup < answer && answer < example,
+                    "{case}: the lookup must come before the answer and the enumeration: {contract}"
+                );
+                assert!(
+                    !contract.contains('\n') && !contract.contains('\r'),
+                    "{case}: the contract must stay a single line: {contract}"
+                );
+                assert!(
+                    !contract.contains('['),
+                    "{case}: nothing may follow the contract: {contract}"
+                );
+            };
+
+            // ① 群默认（关闭）：查名字也仍然是发言，这一轮只能以 suspend 收尾。
+            assert_name_clause(&contract_of(&sample_msg()), "disabled group");
+
+            // ② 群允许发言：第 13 轮就是这一种——查完名单再用 qq_send 把答案说出来。
+            handle_qq_set_reply_policy(&set_enabled(
+                "qq_set_reply_policy",
+                &data_dir,
+                Some("123456"),
+                true,
+            ))
+            .expect("enable the group");
+            assert_name_clause(&contract_of(&sample_msg()), "enabled group");
+
+            // ③ 私聊：没有名单可翻，答案是直接说「不知道」，同样只能落在 message 里。
+            let mut private = sample_msg();
+            private.message_type = "private".to_string();
+            private.sender_id = "789".to_string();
+            assert_name_clause(&contract_of(&private), "private");
+
+            // ④ 群被禁言：这一轮照样得先把答案写进 qq_send，再被闸门拦下。
+            record_mute(123456, now_ms() as i64 + 600_000);
+            assert_name_clause(&contract_of(&sample_msg()), "muted group");
+            clear_mute(123456);
+
+            // 名单与契约只进 notes：history 里的 display 一个字都不许多。
+            for msg in [&sample_msg(), &private] {
+                let display = display_of(msg);
+                assert!(
+                    !display.contains("qq_get_group_members")
+                        && !display.contains("turn contract"),
+                    "the name-question clause must stay out of history: {display}"
+                );
+            }
+        });
+    }
+
     // "这条几点发的 / 现在几点" 是事实题：消息头里的时间只说**那条消息**何时发出，
     // 从来没有"现在几点"。线上第 68 轮模型只能猜（"现在系统时间差不多北京时间11点"），
     // 猜完不调工具、只写一句正文，整轮被判 no_tool_call 丢掉。所以 notes 里带
@@ -9715,6 +10540,10 @@ mod image_fetch_tests {
             "qpic.cn",
             "qq.com",
             "MULTIMEDIA.NT.QQ.COM.CN",
+            // QQ 小程序卡片封面用的腾讯 UGC 图床。
+            "pic.ugcimg.cn",
+            "qq.ugcimg.cn",
+            "UGCIMG.CN",
         ] {
             assert!(image_url_host_allowed(host), "{host} must be allowed");
         }
@@ -9723,6 +10552,10 @@ mod image_fetch_tests {
             "qq.com.evil.com",
             "notqq.com",
             "qpic.cn.example.org",
+            // 只是"长得像" ugcimg.cn 的域名同样不在白名单里。
+            "evil-ugcimg.cn",
+            "ugcimg.cn.evil.com",
+            "notugcimg.cn",
             "",
             "127.0.0.1",
         ] {
@@ -9731,6 +10564,29 @@ mod image_fetch_tests {
                 continue;
             }
             assert!(!image_url_host_allowed(host), "{host} must be refused");
+        }
+    }
+
+    // 卡片封面：`pic.ugcimg.cn` / `qq.ugcimg.cn` 放行，仿冒域名拒绝，而且
+    // 报错文案必须点名 `*.ugcimg.cn`——模型据此才知道该找什么样的链接。
+    #[test]
+    fn ugcimg_card_covers_pass_but_lookalike_hosts_do_not() {
+        image_url_check("https://pic.ugcimg.cn/cover/a.png")
+            .expect("pic.ugcimg.cn must pass the host gate");
+        image_url_check("https://qq.ugcimg.cn/cover/a.png")
+            .expect("qq.ugcimg.cn must pass the host gate");
+        for host in ["evil-ugcimg.cn", "ugcimg.cn.evil.com", "notugcimg.cn"] {
+            let error = image_url_check(&format!("https://{host}/cover/a.png"))
+                .expect_err("a look-alike host must be refused");
+            assert!(error.starts_with("outside:"), "{error}");
+            assert!(
+                error.contains(host),
+                "the refusal must name the host: {error}"
+            );
+            assert!(
+                error.contains("*.ugcimg.cn"),
+                "the refusal must list the UGC image host: {error}"
+            );
         }
     }
 
@@ -10051,11 +10907,14 @@ mod channel_hint_tests {
     // from 900 to 1000 for the【先看是哪个渠道】paragraph: the card is injected
     // into every session, so it must say which channel it is talking about (and
     // that a Feishu session keeps its JSON envelope) before it forbids anything.
+    // It moved from 1000 to 1300 for the【贴表情】paragraph: the message-reaction
+    // recipe (endpoint + body + how to confirm the like landed) cannot be said
+    // in fewer words without dropping the part the model actually needs.
     #[test]
     fn the_hint_stays_a_channel_card() {
         let hint = hint();
         assert!(
-            hint.chars().count() < 1000,
+            hint.chars().count() < 1300,
             "channel hint must stay short: {} chars",
             hint.chars().count()
         );
