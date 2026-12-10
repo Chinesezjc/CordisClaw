@@ -544,7 +544,16 @@ def emit_json(rows, meta):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cases", default=DEFAULT_CASES)
-    parser.add_argument("--predictions", required=True)
+    parser.add_argument(
+        "--predictions",
+        default=None,
+        help="predictions jsonl; omit with --from-cases to score the recorded turns",
+    )
+    parser.add_argument(
+        "--from-cases",
+        action="store_true",
+        help="score what the model actually said in each turn (the baseline)",
+    )
     parser.add_argument(
         "--judge-model",
         default=None,
@@ -555,7 +564,17 @@ def main(argv=None):
 
     try:
         cases = load_jsonl(args.cases, "case")
-        predictions = load_jsonl(args.predictions, "prediction")
+        if args.from_cases:
+            # The baseline is the behaviour that produced the labels: every one
+            # of these turns is a real failure, so this should score zero.
+            predictions = [
+                {"id": case["id"], "calls": case.get("calls", []), "text": case.get("text") or ""}
+                for case in cases
+            ]
+        elif args.predictions:
+            predictions = load_jsonl(args.predictions, "prediction")
+        else:
+            raise ValueError("需要 --predictions，或者 --from-cases 来打分原始轮次")
         case_by_id = index_by_id(cases, "case")
         prediction_by_id = index_by_id(predictions, "prediction")
     except (OSError, ValueError) as error:
