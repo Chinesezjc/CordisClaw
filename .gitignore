@@ -25,3 +25,7 @@ data/
 
 # 真实轮次语料（含群聊内容，体积大）
 evals/*.jsonl
+# 人工标注题也是从真实轮次重建的，同样含群聊内容；只提交 build.py/check.py/README.md
+evals/labeled/*.jsonl
+# Python 字节码缓存（evals/labeled 的自测会生成）
+__pycache__/
