@@ -47,7 +47,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -146,10 +146,8 @@ impl RuntimeSnapshot {
                     .as_ref()
                     .map(|docs| docs.nodes.as_slice())
                     .unwrap_or(&[]);
-                let agent_accessible_node_count = declared
-                    .iter()
-                    .filter(|node| node.agent_accessible)
-                    .count();
+                let agent_accessible_node_count =
+                    declared.iter().filter(|node| node.agent_accessible).count();
                 let mut nodes: Vec<CapabilityNode> = declared
                     .iter()
                     .filter(|node| full || node.agent_accessible)
@@ -781,6 +779,11 @@ pub struct RuntimeHost {
     /// from "the port is still delivering": a dead QQ port leaves every other
     /// counter looking healthy while this one goes stale.
     last_inbound_ms: AtomicU64,
+    /// Replay/eval isolation: when set, channel side-effect nodes
+    /// (`qq_send`, `feishu_send`, `qq_recall`, …) are not executed. A normal
+    /// process never sets it; `replay` does, so an evaluation cannot speak
+    /// into a live room or retract a real message.
+    channel_dry_run: AtomicBool,
     config: RwLock<RuntimeConfig>,
     snapshot_root: PathBuf,
     current_snapshot: RwLock<Arc<RuntimeSnapshot>>,
@@ -1611,6 +1614,7 @@ impl RuntimeHost {
             fixtures_root,
             started_at_ms: crate::spill_cleanup::now_ms(),
             last_inbound_ms: AtomicU64::new(0),
+            channel_dry_run: AtomicBool::new(false),
             snapshot_root,
             current_snapshot: RwLock::new(initial_snapshot),
             candidate_snapshot: Mutex::new(None),
@@ -1826,6 +1830,23 @@ impl RuntimeHost {
             });
         }
         self.soul_provider().set(soul_key, soul)
+    }
+
+    /// Turn channel-side-effect interception on for this host.
+    ///
+    /// A dry-run call is still dispatched, resolved and validated (so the
+    /// model sees the same tool event and arguments), but the plugin node is
+    /// not executed: the call returns a success payload shaped like the real
+    /// one. `replay` turns this on so a labeled eval can never send to a
+    /// production room.
+    pub fn set_channel_dry_run(&self, enabled: bool) {
+        self.channel_dry_run.store(enabled, Ordering::SeqCst);
+    }
+
+    /// Whether channel side-effect nodes are intercepted (see
+    /// [`Self::set_channel_dry_run`]).
+    pub fn channel_dry_run(&self) -> bool {
+        self.channel_dry_run.load(Ordering::SeqCst)
     }
 
     /// Workspace-root-relative `data/` directory. Public because the

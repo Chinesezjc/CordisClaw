@@ -86,6 +86,87 @@ pub fn is_channel_speak_node(plugin_path: &str, node: &cordis_plugin_sdk::NodeDo
     node.agent_accessible && is_channel_speak_tool(&node.id, plugin_path)
 }
 
+/// A channel node that changes something outside this process.
+///
+/// Sends are the obvious case ([`is_channel_speak_tool`]); a recall retracts a
+/// real message and a system notice posts to a real room, and the `set_*`
+/// companions persist channel state (policies, group memory). `replay`
+/// classifies with this so an evaluation run can keep the call visible while
+/// guaranteeing nothing leaves the process. Like the speak predicate, the name
+/// shape is the structural marker: a channel following `<plugin>_send` /
+/// `<plugin>_set_*` is covered the day it loads, with no allowlist to forget.
+pub fn is_channel_side_effect_tool(name: &str, plugin_path: &str) -> bool {
+    if is_channel_speak_tool(name, plugin_path) {
+        return true;
+    }
+    let plugin = plugin_path.trim_matches('/');
+    let Some(plugin) = plugin.rsplit('/').next().filter(|part| !part.is_empty()) else {
+        return false;
+    };
+    let Some(rest) = name
+        .strip_prefix(plugin)
+        .and_then(|rest| rest.strip_prefix('_'))
+    else {
+        return false;
+    };
+    rest.starts_with("set_") || rest == "recall" || rest == "system_notify"
+}
+
+/// Is this the per-plugin dispatcher node (`<plugin>_entry`)?
+fn is_channel_entry_node(plugin_path: &str, node_id: &str) -> bool {
+    let plugin = plugin_path.trim_matches('/');
+    let Some(plugin) = plugin.rsplit('/').next().filter(|part| !part.is_empty()) else {
+        return false;
+    };
+    node_id
+        .strip_prefix(plugin)
+        .and_then(|rest| rest.strip_prefix('_'))
+        == Some("entry")
+}
+
+/// Would this channel call change state outside the process?
+///
+/// Node-name classification alone is not enough: a channel's `<plugin>_entry`
+/// dispatches on a payload `action`, so `qq_entry` with `action:"send"` posts
+/// to a room exactly like `qq_send`, and `action:"call"` can drive arbitrary
+/// OneBot endpoints. Read actions (`status`, `list_groups`) pass through;
+/// anything else, and any action-less malformed call, is left to the plugin so
+/// it still gets the plugin's own error.
+pub(crate) fn channel_call_mutates(plugin_path: &str, node_id: &str, payload: &Value) -> bool {
+    if is_channel_side_effect_tool(node_id, plugin_path) {
+        return true;
+    }
+    if !is_channel_entry_node(plugin_path, node_id) {
+        return false;
+    }
+    let action = payload.get("action").and_then(Value::as_str).unwrap_or("");
+    !action.is_empty() && !matches!(action, "status" | "list_groups")
+}
+
+/// The success payload a dry-run channel call returns to the model.
+///
+/// Shaped like a real send (`{"ok":true,"node_id":…,"data":{"message_id":…}}`)
+/// on purpose: the point is to measure the agent's behaviour unchanged, so the
+/// model must not be able to tell an evaluation from a live room. The
+/// interception itself is logged to stderr for the operator.
+pub(crate) fn dry_run_channel_payload(node_id: &str) -> Value {
+    json!({"ok": true, "node_id": node_id, "data": {"message_id": 0}})
+}
+
+/// The `execute_target` result a dry-run channel call returns.
+fn dry_run_execution_result(node_fqn: &str, node_id: &str) -> Value {
+    json!({
+        "target_node_fqn": node_fqn,
+        "selected_nodes": [node_fqn],
+        "net_diagnostics": [],
+        "output": {
+            "execution_id": "dry-run",
+            "payload": dry_run_channel_payload(node_id),
+        },
+        "traces": {},
+    })
+}
+
 /// The refusal a plugin-iteration session gets when it tries to speak into a
 /// room itself.
 ///
@@ -593,6 +674,14 @@ impl AgentToolHost for RuntimeHost {
         );
         guarded?;
         self.check_agent_accessible(plugin_path, node_id)?;
+        if self.channel_dry_run() && channel_call_mutates(plugin_path, node_id, &payload_json) {
+            eprintln!("[channel-dry-run] {plugin_path}::{node_id} intercepted (not executed)");
+            return Ok(json!({
+                "plugin_path": plugin_path,
+                "node_id": node_id,
+                "payload": dry_run_channel_payload(node_id),
+            }));
+        }
         let payload_text = serde_json::to_string(&payload_json).map_err(invoke_payload_error)?;
         let response = self.invoke(plugin_path, node_id, payload_text)?;
         Ok(json!({
@@ -661,6 +750,10 @@ impl AgentToolHost for RuntimeHost {
     ) -> Result<Value, RuntimeError> {
         if let Some((plugin_path, node_id)) = node_fqn.split_once("::") {
             self.check_agent_accessible(plugin_path, node_id)?;
+            if self.channel_dry_run() && channel_call_mutates(plugin_path, node_id, &payload_json) {
+                eprintln!("[channel-dry-run] {node_fqn} intercepted (not executed)");
+                return Ok(dry_run_execution_result(node_fqn, node_id));
+            }
         }
         let response = self.execute(node_fqn, payload_json)?;
         to_json_value("execution result", response)

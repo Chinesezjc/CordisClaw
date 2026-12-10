@@ -10,8 +10,8 @@
 
 use crate::agent_api::{AgentBackend, AgentToolHost};
 use crate::agent_tools::{
-    filter_kernel_introspection_messages, invoke_payload_error, io_error_at,
-    parse_tool_value_arguments, to_json_value, ReadFileArgs,
+    channel_call_mutates, filter_kernel_introspection_messages, invoke_payload_error, io_error_at,
+    is_channel_side_effect_tool, parse_tool_value_arguments, to_json_value, ReadFileArgs,
 };
 use crate::core::error::RuntimeError;
 use crate::core::models::{PluginArtifact, PluginExecution};
@@ -841,6 +841,72 @@ fn invoke_plugin_cannot_resolve_a_node_no_plugin_declares() {
         "invalid argument: invoke_plugin needs a plugin_path: no loaded plugin declares node \
          no_such_node"
     );
+}
+
+#[test]
+#[serial]
+fn channel_dry_run_intercepts_a_send_with_a_success_payload() {
+    let (_temp, host) = json_plugin_host();
+    let session = start_session(&host);
+    assert!(!host.channel_dry_run(), "normal hosts never intercept");
+    host.set_channel_dry_run(true);
+    assert!(host.channel_dry_run());
+    let value = AgentToolHost::agent_invoke_plugin(
+        &host,
+        &session,
+        "demo",
+        "demo_send",
+        json!({"message": "hi"}),
+    )
+    .expect("dry-run invoke");
+    assert_eq!(value["plugin_path"], "demo");
+    assert_eq!(value["node_id"], "demo_send");
+    assert_eq!(value["payload"]["ok"], true);
+    assert_eq!(value["payload"]["data"]["message_id"], 0);
+}
+
+#[test]
+#[serial]
+fn channel_dry_run_leaves_reads_and_other_nodes_alone() {
+    let (_temp, host) = json_plugin_host();
+    let session = start_session(&host);
+    host.set_channel_dry_run(true);
+    let value =
+        AgentToolHost::agent_invoke_plugin(&host, &session, "demo", "echo", json!({"x": 1}))
+            .expect("invoke");
+    assert_eq!(value["payload"], json!({"x": 1}));
+}
+
+#[test]
+#[serial]
+fn channel_dry_run_intercepts_execute_target() {
+    let (_temp, host) = json_plugin_host();
+    host.set_channel_dry_run(true);
+    let value =
+        AgentToolHost::agent_execute_target(&host, "demo::demo_send", json!({"message": "hi"}))
+            .expect("dry-run execute");
+    assert_eq!(value["target_node_fqn"], "demo::demo_send");
+    assert_eq!(value["selected_nodes"], json!(["demo::demo_send"]));
+    assert_eq!(value["output"]["payload"]["ok"], true);
+}
+
+#[test]
+#[serial]
+fn channel_side_effect_predicate_covers_sends_setters_and_room_mutations() {
+    for name in [
+        "qq_send",
+        "qq_send_image",
+        "qq_set_reply_policy",
+        "qq_set_group_memory",
+        "qq_recall",
+        "qq_system_notify",
+    ] {
+        assert!(is_channel_side_effect_tool(name, "qq"), "{name}");
+    }
+    assert!(is_channel_side_effect_tool("qq_send", "nested/qq"));
+    assert!(!is_channel_side_effect_tool("qq_get_sent", "qq"));
+    assert!(!is_channel_side_effect_tool("qq_send", "web"));
+    assert!(!is_channel_side_effect_tool("send", "/"));
 }
 
 #[test]
@@ -2399,4 +2465,50 @@ fn a_node_that_reports_ok_false_finishes_failed_with_its_error() {
         "invalid argument: plugin reported failure: boom from node"
     );
     assert!(done["finished_at_ms"].is_number());
+}
+
+#[test]
+#[serial]
+fn channel_call_mutates_covers_entry_dispatched_actions() {
+    // The entry node picks its handler from `action`; a send through it is a
+    // real room post just like the dedicated node.
+    assert!(channel_call_mutates(
+        "qq",
+        "qq_entry",
+        &json!({"action": "send"})
+    ));
+    assert!(channel_call_mutates(
+        "qq",
+        "qq_entry",
+        &json!({"action": "call"})
+    ));
+    assert!(channel_call_mutates(
+        "qq",
+        "qq_entry",
+        &json!({"action": "configure"})
+    ));
+    // Reads and malformed calls keep reaching the plugin.
+    assert!(!channel_call_mutates(
+        "qq",
+        "qq_entry",
+        &json!({"action": "status"})
+    ));
+    assert!(!channel_call_mutates(
+        "qq",
+        "qq_entry",
+        &json!({"action": "list_groups"})
+    ));
+    assert!(!channel_call_mutates("qq", "qq_entry", &json!({})));
+    // Dedicated nodes are classified by name, entry dispatch by action.
+    assert!(channel_call_mutates("qq", "qq_send", &json!({})));
+    assert!(!channel_call_mutates(
+        "qq",
+        "qq_get_sent",
+        &json!({"action": "send"})
+    ));
+    assert!(!channel_call_mutates(
+        "/",
+        "send",
+        &json!({"action": "send"})
+    ));
 }

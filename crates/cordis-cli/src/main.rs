@@ -1,5 +1,5 @@
 use cordis_agent::ShellAgentReply;
-use cordis_runtime::agent_api::AgentToolEvent;
+use cordis_runtime::agent_api::{AgentReply, AgentToolEvent};
 use cordis_runtime::context::ContextRegistry;
 use cordis_runtime::core::error::RuntimeError;
 use cordis_runtime::host::{
@@ -26,6 +26,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
+
+mod replay;
 
 /// Structured message envelope carried over `agent_trigger`.
 ///
@@ -658,9 +660,15 @@ fn main() {
     let _ = cordis_agent::install();
     // The iteration runner is a seam too: today the kernel's own pipeline
     // backs it, and moving that pipeline into the crate swaps this line.
-    let _ = cordis_runtime::iteration_api::install_iteration_runner(Box::new(
-        cordis_agent::iteration::CargoIterationRunner,
-    ));
+    // `replay` intentionally leaves it uninstalled: an evaluation must not
+    // rewrite the real plugin tree and rebuild its artifacts, so a model that
+    // calls `request_iteration` gets the documented missing-runner error
+    // instead of a live iteration.
+    if args.first().map(|x| x.as_str()) != Some("replay") {
+        let _ = cordis_runtime::iteration_api::install_iteration_runner(Box::new(
+            cordis_agent::iteration::CargoIterationRunner,
+        ));
+    }
 
     if args.first().map(|x| x.as_str()) == Some("auto-update") {
         if let Err(err) = run_auto_update(&args[1..]) {
@@ -749,6 +757,14 @@ fn main() {
         }
         return;
     }
+    if args.first().map(|x| x.as_str()) == Some("replay") {
+        if let Err(err) = run_replay(&args[1..]) {
+            eprintln!("replay failed: {err}");
+            eprintln!("{}", usage());
+            std::process::exit(1);
+        }
+        return;
+    }
     if args.first().map(|x| x.as_str()) == Some("gate") {
         run_gate(&args[1..]);
         return;
@@ -806,6 +822,85 @@ fn run_loader(root: Option<PathBuf>) -> Result<(), Box<dyn std::error::Error>> {
     }
 
     Ok(())
+}
+
+/// Run labeled eval cases through the live agent loop and write `preds.jsonl`.
+///
+/// Read-only on purpose: artifacts are loaded, never rebuilt. A live service
+/// may be serving the same `fixtures/artifacts`, so calling `prepare_artifacts`
+/// here could yank the artifacts out from under it.
+fn run_replay(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let options = replay::parse_args(args)?;
+    let cases = replay::load_cases(&options.cases)?;
+    // Isolation. Session snapshots and plugin stores go under a throwaway data
+    // dir so an evaluation never rewrites the repository's `data/`. Channel
+    // side-effect nodes are intercepted at the host: a real `qq_send` would
+    // post into a production room. `CORDIS_REPLAY_DRY_RUN=0` is the explicit
+    // opt-out for a rehearsal against a scratch deployment.
+    let data_dir = std::env::var_os("CORDIS_DATA_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            std::env::temp_dir().join(format!("cordis-replay-data-{}", std::process::id()))
+        });
+    fs::create_dir_all(&data_dir)?;
+    if std::env::var_os("CORDIS_DATA_DIR").is_none() {
+        std::env::set_var("CORDIS_DATA_DIR", &data_dir);
+    }
+    let dry_run = std::env::var("CORDIS_REPLAY_DRY_RUN")
+        .map(|value| value != "0")
+        .unwrap_or(true);
+    let host = Arc::new(RuntimeHost::boot(&options.fixtures)?);
+    host.set_channel_dry_run(dry_run);
+    eprintln!(
+        "replay: channel dry-run={dry_run} (CORDIS_REPLAY_DRY_RUN=0 allows real sends); \
+         data dir={}",
+        data_dir.display()
+    );
+    if let Some(model) = options.model.as_deref() {
+        let mut config = host.config_value();
+        replay::override_model(&mut config, model);
+        host.install_config(config);
+    }
+    let host: Arc<dyn replay::ReplayHost> = host;
+    let predictions = replay::replay(host, &cases, options.limit, options.timeout);
+    replay::write_predictions(&options.out, &predictions)?;
+    eprintln!(
+        "replay: wrote {} prediction(s) to {} (cases {})",
+        predictions.len(),
+        options.out.display(),
+        options.cases.display()
+    );
+    Ok(())
+}
+
+impl replay::ReplayHost for RuntimeHost {
+    fn start_session(&self) -> Result<String, String> {
+        // Channel-shaped on purpose: the cases are channel batches whose
+        // protocol ends a turn with `suspend`. The `serve` channel path starts
+        // its rooms the same way; plain agent-chat sessions would not even
+        // offer the tool the input tells the model to call.
+        let started = self.agent_start_with(
+            AgentSessionKind::RuntimeShell,
+            cordis_runtime::host::AgentStartOptions {
+                profile: None,
+                soul_key: String::new(),
+                require_end_tool: true,
+            },
+        );
+        started
+            .map(|session| session.session_id)
+            .map_err(|error| error.to_string())
+    }
+
+    fn inject_turn(&self, session_id: &str, input: &str, text: &str) -> Result<(), String> {
+        self.agent_inject(session_id, input, text)
+            .map_err(|error| error.to_string())
+    }
+
+    fn send(&self, session_id: &str, input: &str) -> Result<AgentReply, String> {
+        self.agent_send(session_id, input)
+            .map_err(|error| error.to_string())
+    }
 }
 
 fn run_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
@@ -3192,6 +3287,8 @@ fn usage() -> String {
     "Usage:
   cargo run -p cordis-runtime -- <fixtures_root>
   cargo run -p cordis-runtime -- serve [fixtures_root] [--runtime-only] [--no-startup-invoke]
+  cargo run -p cordis-runtime -- replay [fixtures_root] --cases <cases.jsonl> --out <preds.jsonl> [--limit N] [--model MODEL] [--case-timeout-secs N]
+    replays labeled eval cases through the live agent loop, one independent session per case, and writes score.py predictions
   cargo run -p cordis-runtime -- reload [plugin_path] [--fixtures-root=<dir>]   (reload in the RUNNING host)
   cargo run -p cordis-runtime -- invoke <plugin_path> <node_id> --payload-json=<json> [--fixtures-root=fixtures] [--runtime-only]
   cargo run -p cordis-runtime -- execute <node_fqn> --payload-json=<json> [--fixtures-root=fixtures] [--runtime-only]
