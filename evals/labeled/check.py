@@ -36,6 +36,22 @@ FAILURE_LABELS = frozenset({
 DEFAULT_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cases.jsonl")
 
 
+def check_first_move(move):
+    """`first_move` is the check the turn should have made before speaking."""
+    if not isinstance(move, dict):
+        return ["first_move 缺失（先做的那个动作）"]
+    problems = []
+    tool = move.get("tool")
+    if not isinstance(tool, str) or not tool.strip():
+        problems.append("first_move.tool 为空")
+    if not isinstance(move.get("arguments"), dict):
+        problems.append("first_move.arguments 不是对象")
+    why = move.get("why")
+    if not isinstance(why, str) or not why.strip():
+        problems.append("first_move.why 为空")
+    return problems
+
+
 def validate_case(case):
     """Return a list of human-readable problems; empty means the case is valid."""
     if not isinstance(case, dict):
@@ -66,6 +82,7 @@ def validate_case(case):
     reference = case.get("reference")
     if not isinstance(reference, str) or not reference.strip():
         problems.append("reference 为空（训练目标）")
+    problems.extend(check_first_move(case.get("first_move")))
 
     return problems
 

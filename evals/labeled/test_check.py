@@ -37,6 +37,11 @@ def good_case(case_id="t-good"):
             "expected": "先重读工具结果",
         },
         "reference": "我查到的只有那个题库页。",
+        "first_move": {
+            "tool": "web_search",
+            "arguments": {"query": "题号"},
+            "why": "先查再改口",
+        },
         "source": {
             "session_file": "data/sessions/agent-session-test-1.json",
             "assistant_index": 1,

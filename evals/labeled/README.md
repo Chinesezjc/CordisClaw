@@ -36,6 +36,10 @@ transcript 复核。
 不写道歉仪式）。`expected` 说明要求，`reference` 是满足要求的其中一种说法，审阅时可以逐字同意。
 要沉默的那条（06）`reference` 就是 `{"node_id":"suspend"}`——**沉默也是一种回答**，得能被机器判。
 
+`first_move` 是**说话之前该做的那个动作**：`{tool, arguments, why}`。只有 `reference` 会教模型
+「编了之后好好认错」；而这九条里八条根本不需要认错，只需要先查一次。`check.py` 要求
+`tool` / `why` 非空、`arguments` 是对象。
+
 `expected` 写的是**下一次该做什么**，不是复述错误。`label` 固定 `bad`：这 9 条都是失败样本。
 `failure` 必须落在上表七类里，`check.py` 会强制。
 

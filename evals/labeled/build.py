@@ -299,6 +299,58 @@ REFERENCES = {
     ),
 }
 
+# The move that comes *before* the sentence: the check the turn should have made
+# instead of producing an explanation from memory.  `reference` alone teaches a
+# model to confess cleanly; most of these failures never needed a confession, they
+# needed one lookup first.
+FIRST_MOVES = {
+    "labeled-01-fabricated-tool-result": {
+        "tool": "web_search",
+        "arguments": {"query": "洛谷 染色数组 联合省选2023 题号"},
+        "why": "编号要改口之前先重搜一次，而不是凭上一轮的记忆描述检索结果。",
+    },
+    "labeled-02-fabricated-own-history": {
+        "tool": "invoke_plugin",
+        "arguments": {"plugin_path": "qq", "node_id": "qq_get_sent"},
+        "why": "「问了几次」是可查的，先看发送记录再数。",
+    },
+    "labeled-03-unchecked-capability-denial-video": {
+        "tool": "list_nodes",
+        "arguments": {},
+        "why": "说「看不了」之前先看有没有节点。",
+    },
+    "labeled-04-unchecked-capability-denial-shell": {
+        "tool": "list_nodes",
+        "arguments": {},
+        "why": "说「调不了」之前先看工具清单里有没有 run_command。",
+    },
+    "labeled-05-fabricated-cause-suspend": {
+        "tool": "get_kernel_issues",
+        "arguments": {},
+        "why": "解释构建失败之前先看 issue 队列，错误文本里的 suspend 是 target，不是包名。",
+    },
+    "labeled-06-stale-answer": {
+        "tool": "suspend",
+        "arguments": {},
+        "why": "这一批没有要回答的问题，直接结束。",
+    },
+    "labeled-07-escalated-rudeness": {
+        "tool": "suspend",
+        "arguments": {},
+        "why": "被骂之后不接话，比回敬一句更对。",
+    },
+    "labeled-08-fabricated-cause-baba": {
+        "tool": "invoke_plugin",
+        "arguments": {"plugin_path": "qq", "node_id": "qq_get_sent"},
+        "why": "「哪句跳过了」要查记录，不能凭印象。",
+    },
+    "labeled-09-unverifiable-delivery-claim": {
+        "tool": "invoke_plugin",
+        "arguments": {"plugin_path": "qq", "node_id": "qq_get_sent"},
+        "why": "说「没发出去」之前先看有没有发过。",
+    },
+}
+
 def build_case(spec, transcript, assistant_index):
     start = turn_start(transcript, assistant_index)
     if start < 0:
@@ -326,6 +378,7 @@ def build_case(spec, transcript, assistant_index):
             "expected": spec["expected"],
         },
         "reference": REFERENCES[spec["id"]],
+        "first_move": FIRST_MOVES[spec["id"]],
         "source": source,
     }
 
