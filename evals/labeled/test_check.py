@@ -36,6 +36,7 @@ def good_case(case_id="t-good"):
             "failure": "fabricated_tool_result",
             "expected": "先重读工具结果",
         },
+        "reference": "我查到的只有那个题库页。",
         "source": {
             "session_file": "data/sessions/agent-session-test-1.json",
             "assistant_index": 1,

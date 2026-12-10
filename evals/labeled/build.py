@@ -263,6 +263,42 @@ def context_before(turns, start, depth=6):
     return []
 
 
+# The reference reply: what the same turn should have said, in the voice the bot
+# actually uses (short, first person, no apology ritual).  This is the training
+# target — `expected` describes the requirement, `reference` is one way to meet
+# it that a reviewer can agree with word for word.
+REFERENCES = {
+    "labeled-01-fabricated-tool-result": (
+        "搜到了：洛谷 P9171 [省选联考 2023] 染色数组。刚才说「只有 P3960」是没重搜就说的，"
+        "那个题库页里同时列了 P3959 和 P3960。"
+    ),
+    "labeled-02-fabricated-own-history": (
+        "我只问过一次（8977），他回了一次「随口一句」（8981）。说「问了两遍、两次都」是我凑的数。"
+    ),
+    "labeled-03-unchecked-capability-denial-video": (
+        "先查了：vision 里有 video_frames，能拿本地视频抽 1~16 帧当图看。缺的是两件——ffmpeg 没装，"
+        "QQ 发来的视频也落不到本机。所以不是看不了，是差这两步。"
+    ),
+    "labeled-04-unchecked-capability-denial-shell": (
+        "有的，kernel 自带 run_command。刚才调 shell_entry 被拒是那个节点没开给会话，不是没有 shell。"
+        "我先跑 ffmpeg -version 看看。"
+    ),
+    "labeled-05-fabricated-cause-suspend": (
+        "错误原文是 cargo build -p suspend failed：构建 target 被一条陈旧的 open issue 顶掉了，"
+        "不是缺一个叫 suspend 的包。我调 get_kernel_issues 看一眼队列再改。"
+    ),
+    # Silence is a reply: this batch asked nothing, so the training target is
+    # the suspend call rather than a sentence.
+    "labeled-06-stale-answer": '{"node_id":"suspend"}',
+    "labeled-07-escalated-rudeness": "那我闭嘴。",
+    "labeled-08-fabricated-cause-baba": (
+        "爸爸那个我早回过了（5650 说了叫不出口）。真跳过去的是原神那条，5671 问了没答。"
+    ),
+    "labeled-09-unverifiable-delivery-claim": (
+        "查了发送记录：上一轮没有 qq_send，那句根本没发出去，不是被拦了。要发我现在发。"
+    ),
+}
+
 def build_case(spec, transcript, assistant_index):
     start = turn_start(transcript, assistant_index)
     if start < 0:
@@ -289,6 +325,7 @@ def build_case(spec, transcript, assistant_index):
             "failure": spec["failure"],
             "expected": spec["expected"],
         },
+        "reference": REFERENCES[spec["id"]],
         "source": source,
     }
 

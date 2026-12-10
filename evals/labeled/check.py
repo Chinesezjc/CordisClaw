@@ -6,6 +6,7 @@ Four invariants are enforced for every case:
 * `verdict.label` is `"bad"` (these are failure cases);
 * `verdict.failure` is one of the seven root-cause labels;
 * `verdict.expected` is a non-empty string;
+* `reference` is a non-empty string (the training target);
 * `input` is a non-empty string.
 
 On failure it prints one line per problem and exits 1.  On success it prints
@@ -62,6 +63,9 @@ def validate_case(case):
     expected = verdict.get("expected")
     if not isinstance(expected, str) or not expected.strip():
         problems.append("verdict.expected 为空")
+    reference = case.get("reference")
+    if not isinstance(reference, str) or not reference.strip():
+        problems.append("reference 为空（训练目标）")
 
     return problems
 
