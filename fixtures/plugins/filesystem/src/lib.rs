@@ -308,6 +308,12 @@ fn handle_fs_search(req: &FsRequest) -> Result<FsResponse, String> {
     let mut matches: Vec<Value> = Vec::new();
     let mut count = 0;
     let max_results = 200;
+    // Bound each side of a match. A spilled tool result is one line of tens of
+    // megabytes; reading it whole and copying that line per match is how a
+    // search over the spill directory reached ~10 GB and the process was
+    // OOM-killed.
+    const MAX_SEARCH_FILE_BYTES: u64 = 4 * 1024 * 1024;
+    const MAX_MATCH_TEXT_CHARS: usize = 2000;
     if path.is_dir() {
         for entry in std::fs::read_dir(&path)
             .map_err(|e| format!("read_dir {path_str}: {e}"))?
@@ -317,6 +323,12 @@ fn handle_fs_search(req: &FsRequest) -> Result<FsResponse, String> {
                 break;
             }
             let fpath = entry.path();
+            let too_large = std::fs::metadata(&fpath)
+                .map(|m| m.len() > MAX_SEARCH_FILE_BYTES)
+                .unwrap_or(false);
+            if too_large {
+                continue;
+            }
             let content = match std::fs::read_to_string(&fpath) {
                 Ok(c) => c,
                 Err(_) => continue,
@@ -326,10 +338,16 @@ fn handle_fs_search(req: &FsRequest) -> Result<FsResponse, String> {
                     break;
                 }
                 if line.contains(pattern) {
+                    let snippet = if line.chars().count() > MAX_MATCH_TEXT_CHARS {
+                        let head: String = line.chars().take(MAX_MATCH_TEXT_CHARS).collect();
+                        format!("{head}… ({} chars)", line.chars().count())
+                    } else {
+                        line.to_string()
+                    };
                     matches.push(json!({
                         "file": fpath.strip_prefix(&path).unwrap_or(fpath.as_path()).to_string_lossy().into_owned(),
                         "line": lineno + 1,
-                        "text": line,
+                        "text": snippet,
                     }));
                     count += 1;
                 }
@@ -607,6 +625,37 @@ mod tests {
         let matches = response.matches.as_ref().unwrap();
         assert_eq!(matches.len(), 1);
         assert_eq!(matches[0]["text"], "needle");
+    }
+
+    /// A file over the search limit is skipped; a long matched line is cut to
+    /// a snippet that says how long the whole line was.
+    #[test]
+    fn fs_search_skips_huge_files_and_truncates_long_lines() {
+        let (_temp, allowed, _parent) = temp_layout();
+        std::fs::write(allowed.join("big.txt"), format!("needle {}", "x".repeat(4 * 1024 * 1024))).unwrap();
+        std::fs::write(allowed.join("long.txt"), format!("needle {}", "y".repeat(5000))).unwrap();
+        std::fs::write(allowed.join("small.txt"), "needle\n").unwrap();
+        let response = handle(&request(json!({
+            "node_id": "fs_search",
+            "pattern": "needle",
+            "path": allowed.to_string_lossy(),
+            "settings": { "read_roots": [allowed.to_string_lossy()] },
+        })))
+        .expect("search allowed dir");
+        let matches = response.matches.as_ref().unwrap();
+        let files: Vec<&str> = matches
+            .iter()
+            .filter_map(|m| m["file"].as_str())
+            .collect();
+        assert!(!files.contains(&"big.txt"), "{files:?}");
+        assert!(files.contains(&"small.txt"), "{files:?}");
+        let long = matches
+            .iter()
+            .find(|m| m["file"] == "long.txt")
+            .expect("long.txt matched");
+        let text = long["text"].as_str().unwrap();
+        assert!(text.ends_with("… (5007 chars)"), "{text}");
+        assert_eq!(text.chars().count(), 2000 + "… (5007 chars)".chars().count());
     }
 
     /// Settings without `read_roots` must not widen the whitelist.

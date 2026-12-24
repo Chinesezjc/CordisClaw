@@ -1107,6 +1107,41 @@ fn search_code_finds_matches_and_skips_undecodable_files() {
     assert_eq!(value["matches"].as_array().expect("matches").len(), 2);
 }
 
+/// A file bigger than the search limit is not source: reading it whole is how
+/// a search over spilled tool output reached ~10 GB and got the process
+/// OOM-killed.
+#[test]
+#[serial]
+fn search_code_skips_a_file_larger_than_the_limit() {
+    let (_temp, host) = empty_host();
+    let root = host.fixtures_root();
+    let big = format!("needle {}", "x".repeat(4 * 1024 * 1024));
+    write_text(&root.join("src/big.txt"), &big);
+    write_text(&root.join("src/small.rs"), "needle\n");
+
+    let value = AgentToolHost::agent_search_code(&host, "needle", Some("src")).expect("search");
+    assert_eq!(value["files_walked"], 2);
+    assert_eq!(value["matches"].as_array().expect("matches").len(), 1);
+    assert_eq!(value["matches"][0]["path"], "small.rs");
+}
+
+/// A matched line longer than the snippet limit is cut down and says how long
+/// it was; one match must not carry a whole spilled result into history.
+#[test]
+#[serial]
+fn search_code_truncates_a_long_matched_line() {
+    let (_temp, host) = empty_host();
+    let root = host.fixtures_root();
+    let long = format!("needle {}", "y".repeat(5000));
+    write_text(&root.join("src/long.rs"), &long);
+
+    let value = AgentToolHost::agent_search_code(&host, "needle", Some("src")).expect("search");
+    let text = value["matches"][0]["text"].as_str().expect("text");
+    assert!(text.starts_with("needle "), "{text}");
+    assert!(text.ends_with("… (5007 chars)"), "{text}");
+    assert_eq!(text.chars().count(), 2000 + "… (5007 chars)".chars().count());
+}
+
 #[test]
 #[serial]
 fn search_code_stops_after_forty_hits() {

@@ -874,18 +874,38 @@ impl AgentToolHost for RuntimeHost {
         // `read_to_string`ing every candidate file even though the caller
         // was capped at 40 rows.
         const MAX_HITS: usize = 40;
+        // A result is bounded twice: a file too big to be source is skipped
+        // before it is read, and a matched line is shown as a snippet. Tool
+        // output spilled to `data/spill` is one gigantic line per result; read
+        // whole and copied once per match, a search over it reached ~10 GB and
+        // the OOM killer took the process.
+        const MAX_SEARCH_FILE_BYTES: u64 = 4 * 1024 * 1024;
+        const MAX_MATCH_TEXT_CHARS: usize = 2000;
         self.walk_code_files_ctl(&search_root, &mut |rel_path, abs_path| {
             walked += 1;
+            let too_large = std::fs::metadata(abs_path)
+                .map(|m| m.len() > MAX_SEARCH_FILE_BYTES)
+                .unwrap_or(false);
+            if too_large {
+                return crate::host::WalkControl::Continue;
+            }
             let content = match std::fs::read_to_string(abs_path) {
                 Ok(c) => c,
                 Err(_) => return crate::host::WalkControl::Continue,
             };
             for (line_no, line_text) in content.lines().enumerate() {
                 if line_text.contains(pattern) {
+                    let trimmed = line_text.trim();
+                    let snippet = if trimmed.chars().count() > MAX_MATCH_TEXT_CHARS {
+                        let head: String = trimmed.chars().take(MAX_MATCH_TEXT_CHARS).collect();
+                        format!("{head}… ({} chars)", trimmed.chars().count())
+                    } else {
+                        trimmed.to_string()
+                    };
                     matches.push(json!({
                         "path": rel_path,
                         "line": line_no + 1,
-                        "text": line_text.trim(),
+                        "text": snippet,
                     }));
                     if matches.len() >= MAX_HITS {
                         break;

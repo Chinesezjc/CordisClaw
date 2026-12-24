@@ -160,6 +160,69 @@ pub fn retention_days() -> u64 {
         .unwrap_or(DEFAULT_RETENTION_DAYS)
 }
 
+/// Default cap on the total bytes kept under `data/spill`.
+///
+/// Age alone was not enough: a single spilled search result reached 48 MB, and
+/// in one day the directory grew to 956 MB. A cap is the backstop for that
+/// shape of result; it removes the oldest files first, so a file that is being
+/// read back today survives a sweep.
+pub const DEFAULT_MAX_TOTAL_MB: u64 = 512;
+
+/// Total-size budget for `data/spill`: `CORDIS_SPILL_MAX_TOTAL_MB`, or the
+/// default. `0` disables the size cap.
+pub fn max_total_mb() -> u64 {
+    std::env::var("CORDIS_SPILL_MAX_TOTAL_MB")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .unwrap_or(DEFAULT_MAX_TOTAL_MB)
+}
+
+/// Remove the oldest regular files until the directory holds at most
+/// `max_bytes` in total. Returns how many were removed.
+pub fn enforce_size_cap(root: &Path, max_bytes: u64) -> usize {
+    let mut files: Vec<(u64, std::time::SystemTime, std::path::PathBuf)> = Vec::new();
+    collect_files(root, &mut files);
+    let mut total: u64 = files.iter().map(|(len, _, _)| *len).sum();
+    if total <= max_bytes {
+        return 0;
+    }
+    files.sort_by_key(|(_, mtime, _)| *mtime);
+    let mut removed = 0;
+    for (len, _, path) in files {
+        if total <= max_bytes {
+            break;
+        }
+        if remove_entry(&path).is_ok() {
+            total = total.saturating_sub(len);
+            removed += 1;
+        }
+    }
+    removed
+}
+
+/// Collect regular files under `root` as `(len, mtime, path)`.
+fn collect_files(root: &Path, out: &mut Vec<(u64, std::time::SystemTime, std::path::PathBuf)>) {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(metadata) = entry_metadata(&path) else {
+            continue;
+        };
+        if metadata.is_dir() {
+            collect_files(&path, out);
+            continue;
+        }
+        if !metadata.is_file() {
+            continue;
+        }
+        if let Ok(mtime) = metadata.modified() {
+            out.push((metadata.len(), mtime, path));
+        }
+    }
+}
+
 /// Sweep `data_dir/spill` at boot. Returns what happened, or `None` when
 /// cleanup is disabled.
 pub fn sweep_data_dir(data_dir: &Path) -> Option<SweepReport> {
@@ -167,7 +230,13 @@ pub fn sweep_data_dir(data_dir: &Path) -> Option<SweepReport> {
     if days == 0 {
         return None;
     }
-    Some(sweep(&data_dir.join("spill"), cutoff_ms(now_ms(), days)))
+    let spill_dir = data_dir.join("spill");
+    let mut report = sweep(&spill_dir, cutoff_ms(now_ms(), days));
+    let cap_mb = max_total_mb();
+    if cap_mb > 0 {
+        report.removed += enforce_size_cap(&spill_dir, cap_mb * 1024 * 1024);
+    }
+    Some(report)
 }
 
 #[cfg(test)]
@@ -359,6 +428,107 @@ mod tests {
         let report = sweep_data_dir(dir.path());
         std::env::remove_var("CORDIS_SPILL_RETENTION_DAYS");
         assert!(report.is_none(), "retention 0 must not sweep");
+    }
+
+    /// A directory already under the cap is left exactly as it is.
+    #[test]
+    fn a_directory_under_the_cap_is_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "short").unwrap();
+        assert_eq!(enforce_size_cap(dir.path(), 1024), 0);
+        assert!(dir.path().join("a.txt").exists());
+    }
+
+    /// Over the cap, the oldest file goes first and the newest survives — the
+    /// file a reader is most likely to be looking at right now.
+    #[test]
+    fn the_size_cap_removes_the_oldest_files_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = dir.path().join("old.txt");
+        let mid = dir.path().join("mid.txt");
+        let new = dir.path().join("new.txt");
+        std::fs::write(&old, vec![b'o'; 400]).unwrap();
+        std::fs::write(&mid, vec![b'm'; 400]).unwrap();
+        std::fs::write(&new, vec![b'n'; 400]).unwrap();
+        age_file(&old, Duration::from_secs(3 * 3600));
+        age_file(&mid, Duration::from_secs(2 * 3600));
+        age_file(&new, Duration::from_secs(3600));
+        // 1200 bytes over a 500 byte cap: two files have to go.
+        assert_eq!(enforce_size_cap(dir.path(), 500), 2);
+        assert!(!old.exists());
+        assert!(!mid.exists());
+        assert!(new.exists());
+    }
+
+    /// A missing root holds nothing, so the cap is already satisfied.
+    #[test]
+    fn a_missing_root_is_under_any_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(enforce_size_cap(&dir.path().join("nope"), 0), 0);
+    }
+
+    /// Symlinks are not regular files and are never counted or removed.
+    #[test]
+    fn the_cap_never_counts_or_removes_a_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real.txt");
+        std::fs::write(&real, vec![b'r'; 400]).unwrap();
+        std::os::unix::fs::symlink(&real, dir.path().join("link.txt")).unwrap();
+        assert_eq!(enforce_size_cap(dir.path(), 500), 0);
+        assert!(real.exists());
+        assert!(dir.path().join("link.txt").exists());
+    }
+
+    /// Files in nested directories count toward the cap.
+    #[test]
+    fn the_size_cap_counts_files_in_nested_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let nested = dir.path().join("sub");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(nested.join("deep.txt"), vec![b'd'; 700]).unwrap();
+        // 700 bytes over a 500 byte cap: the nested file is removed.
+        assert_eq!(enforce_size_cap(dir.path(), 500), 1);
+        assert!(!nested.join("deep.txt").exists());
+    }
+
+    /// A file whose stat fails is skipped, not counted toward the cap.
+    #[test]
+    fn a_file_that_cannot_be_stated_is_not_counted_by_the_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gone.txt");
+        std::fs::write(&path, vec![b'g'; 700]).unwrap();
+        *TEST_STAT_FAILURE.lock().unwrap() = Some(path.clone());
+        // Cap 0 would remove anything it could see; the file is invisible.
+        assert_eq!(enforce_size_cap(dir.path(), 0), 0);
+        assert!(path.exists());
+    }
+
+    /// The cap reads `CORDIS_SPILL_MAX_TOTAL_MB`; `0` disables it.
+    #[test]
+    #[serial]
+    fn the_size_cap_can_be_disabled_by_the_environment() {
+        std::env::set_var("CORDIS_SPILL_MAX_TOTAL_MB", "0");
+        assert_eq!(max_total_mb(), 0);
+        std::env::remove_var("CORDIS_SPILL_MAX_TOTAL_MB");
+        assert_eq!(max_total_mb(), DEFAULT_MAX_TOTAL_MB);
+    }
+
+    /// `sweep_data_dir` applies both rules: age, then the size cap.
+    #[test]
+    #[serial]
+    fn sweeping_a_data_dir_also_enforces_the_size_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let spill = dir.path().join("spill");
+        std::fs::create_dir_all(&spill).unwrap();
+        std::fs::write(spill.join("a.txt"), vec![b'a'; 700_000]).unwrap();
+        std::fs::write(spill.join("b.txt"), vec![b'b'; 700_000]).unwrap();
+        age_file(&spill.join("a.txt"), Duration::from_secs(3600));
+        std::env::set_var("CORDIS_SPILL_MAX_TOTAL_MB", "1");
+        let report = sweep_data_dir(dir.path()).expect("cleanup enabled by default");
+        std::env::remove_var("CORDIS_SPILL_MAX_TOTAL_MB");
+        assert_eq!(report.removed, 1);
+        assert!(!spill.join("a.txt").exists());
+        assert!(spill.join("b.txt").exists());
     }
 
     #[test]
