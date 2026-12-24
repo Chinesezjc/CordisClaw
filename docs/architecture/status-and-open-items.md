@@ -2,7 +2,7 @@
 
 ## 1. 判定口径
 
-- 本文基于当前仓库现状整理，最近更新：2026-12-07。
+- 本文基于当前仓库现状整理，最近更新：2026-12-24。
 - 历史规划蓝图已经吸收进 [design-blueprint.md](./design-blueprint.md)，因此本文结论来自三类证据的交叉比对：
   - 设计蓝图：[design-blueprint.md](./design-blueprint.md)
   - 架构文档：[system-overview.md](./system-overview.md)、[contracts-and-loading.md](./contracts-and-loading.md)、[runtime-semantics.md](./runtime-semantics.md)、[maintenance-guide.md](./maintenance-guide.md)
@@ -30,10 +30,51 @@
 | Service 生命周期 | 部分完成 | `Service` trait + `ServiceRegistry` + `NodeType::Task` 已实现；startup invoke 的服务已有**进程内监管**（端口 + 线程契约，见 3.45）；plugin load 时自动 start 尚未接入 |
 | 插件封装形态蓝图 | 部分完成 | `dylib` + JSON artifact + process 已落地；`cdylib` / `WASM` 未实现 |
 | 更真实的运行入口与服务化边界 | 部分完成 | `RuntimeHost`、`serve` REPL、agent chat、shell console 可用；尚未稳定化为外部服务边界 |
+| 评测重放入口 | 已完成 | `cordis-runtime replay <fixtures> --cases … --out …` 把 `evals/labeled/cases.jsonl` 的 `input` 原文重放进真实 `RuntimeHost` agent 循环：每条 case 独立 `RuntimeShell` 会话，`context` 经 `agent_inject` 写历史（不额外计模型轮次），输出 `score.py` 的 `preds.jsonl`。单条失败/超时只产出空预测、不中断整批；channel 副作用节点（`*_send` / `*_set_*` / `*_recall` / `*_system_notify`）在 host 入口 dry-run，`replay` 的数据目录走临时目录，保证评测不向线上群发消息 | `replay::replay()`、`ReplayHost`、`RuntimeHost::set_channel_dry_run()` |
 | YAML 配置入口 | 已完成 | runtime / kernel / llm_api / plugins 配置模型完整 |
 | CI | 已完成 | GitHub Actions（`.github/workflows/ci.yml`）：push main + PR 触发，ubuntu-latest 上执行 raw-thread 契约扫描（`scripts/check_raw_threads.py` + 样例测试）/ fmt / clippy `-D warnings` / prepare-artifacts / build / test（并行）；x86_64-linux 门控恒真，dylib 集成测试全量执行，fixture 插件经 `prepare-artifacts` 预构建并由 rust-cache 缓存。并行安全：snapshot 目录名带创建者 pid，boot 的 stale 清理只删已死进程的残留（`cleanup_stale_snapshot_dirs`）；mock LLM server accept 超时 CI 下 900s / 本地 30s（`mock_llm_accept_timeout`，冷缓存 runner 上迭代测试中途 cargo build 远超 30s）。工具链由 `rust-toolchain.toml` 钉在 1.97.1，CI 同步 `toolchain: 1.97.1`（见 5.2.53）；fixtures 测试（12 个 member + 10 个 excluded expr 子 crate + root 占位）由 `scripts/test-fixtures.sh` 跑进同一 job（见 5.2.54） |
 
 ## 3. 已完成
+
+### 3.0f QQ 图片：直链过期时走 OneBot `get_image`（2026-12-10）
+
+**症状**：群里发图，bot 回"图片下载失败/链接过期"；kernel 日志
+
+```
+image_input: skip url=https://multimedia.nt.qq.com.cn/download?appid=1407&fileid=...&rkey=...
+  reason=fetch failed: status 400 Bad Request
+```
+
+**定位**：把日志里的 URL 直接请求一遍，CDN 返回
+`{"retcode":-5503007,"retmsg":"download url has expired","retryflag":0}`；补上浏览器 UA
+与 `Referer` 结果相同，所以不是请求头问题。三条证据指向 NapCat 侧：21:29 与 21:58 两条
+**不同**图片（`fileid` 不同）的 `rkey` 完全相同；`get_msg` 重读那条消息返回的还是同一个
+`rkey`；NapCat 已连续运行 8 天。即 QQ 会话的 `rkey` 已过期，而 NapCat 不刷新它。
+
+**关键发现**：NapCat 的 `get_image`（用 image 段里的 `file`，不是 `fileid`）能直接返回
+**本机原图路径**与 base64，完全绕过 CDN 直链。实测：
+
+```
+POST /get_image {"file":"1ED3945F....jpg"}
+→ {"status":"ok","data":{"file":"/root/.config/QQ/.../nt_data/Pic/.../xxx.jpg", ...}}
+```
+
+**修复（三层）**：
+
+1. **入站兜底**（`fixtures/plugins/qq/src/lib.rs`）：`build_envelope` 改为可注入
+   resolver——从 `raw_event` 的 image 段抽出 `(url, file)`，优先 `get_image` 取字节并按
+   内容寻址落到 `data/media/<sha256>.<ext>`，envelope 的 `images` 里放这个**相对路径**；
+   取不到才回落 CDN 直链。`build_envelope` 仍是纯函数的薄包装，测试注入假 resolver。
+2. **kernel 认本地路径**（`crates/cordis-runtime/src/image_cache.rs`）：
+   `fetch_and_cache` 对非 `http(s)` 的来源按 `data/media/<name>` 解析（复用
+   `resolve_path` 的越界校验），直接读文件；`http(s)` 行为不变。
+3. **诊断可见**（`crates/cordis-runtime/src/image_input.rs`）：`fetch_http` 非 2xx 时把
+   响应体里的 `retmsg` 拼进错误文本（`status 400 Bad Request: download url has expired`），
+   skip 日志不再只有状态码，模型也不会再猜"同一条链接"。
+4. `qq_fetch_image_url` 增加 `file` 兜底：直链失败时用 `get_image` 取本地原图。
+
+**运维结论**：NapCat 长时间不重启会让 `rkey` 过期到全量图片不可下载，
+`systemctl restart napcat` 可立即恢复直链；但兜底路径落地后，bot 不再依赖 `rkey` 是否有效。
 
 ### 3.0d 插件迭代审计记录（2026-12-01）
 
@@ -1666,8 +1707,9 @@ security 回归测试覆盖）；agent lib 断言 spec
   counts: {plugins, nodes, agent_accessible_nodes}}`。清单由
   `RuntimeSnapshot::capabilities(full)` 从**已注册的 manifest 元数据**
   （`RegisteredPlugin::docs`）生成：不 `dlopen`、不读盘、只拿一次读锁；
-  插件按 `path` 排序，节点按 `agent_accessible` 降序（可调用在前）再按 id
-  稳定排序，`summary` 取 docs 里的一句话（没有则空串）。
+  插件按 `path` 排序，节点保留 `interfaces.json` 的**声明顺序**
+  （`fs_read, fs_list, fs_search` / `ocr_image, video_frames, shrink_image`），
+  `summary` 取 docs 里的一句话（没有则空串）。
 - **体积控制**：默认 `full=false` 只列 `agent_accessible` 节点，并给每个插件
   一行 `node_count` / `agent_accessible_node_count`；`counts` 始终描述完整
   注册表。`full=true` 才列出被访问闸门拒绝的节点。
@@ -1683,10 +1725,73 @@ security 回归测试覆盖）；agent lib 断言 spec
 
 **测试**：`invoke_coverage` 用真实 fixtures 建 host，断言 `vision` 插件与
 `video_frames` 节点存在且 `agent_accessible=true`、counts 与注册表节点数一致、
-默认精简版不含 `filesystem::fs_write`、`full=true` 列出全部节点且可调用节点
-在前；同时断言所有 dylib 的 `loaded=false`、`plugin_load_count` 未变化
+默认精简版不含 `filesystem::fs_write`、`full=true` 列出全部节点且保留声明
+顺序；同时断言所有 dylib 的 `loaded=false`、`plugin_load_count` 未变化
 （没有 `dlopen`）。selfcheck 单测用含三条"做不到"的假 exchange 驱动，断言
 提示词带上这段对话、次数与关键词。
+
+### 3.50 按需注入能力清单（2026-12-10）
+
+**缺口**：3.49 的清单只在 agent 主动调 `get_kernel_status` 时出现。模型不知道
+自己有哪些节点，于是要么不去调用本来存在的 `vision` / `web` 节点，要么凭想象
+说"做不了"。把整份清单每轮塞进 prompt 又会烧 token——清单基本不变。
+
+**改动**：
+
+- `crates/cordis-runtime/src/capability_manifest.rs`：纯函数
+  `prepare_capability_notice(capabilities, previous)` 决定本轮该追加什么。
+  指纹 = 对 `plugin → agent_accessible node ids` 映射取 sha256；节点列表先
+  排序再哈希，因此只改声明顺序不产生增量。`CapabilityMemo` 同时保存指纹和
+  节点映射（只有指纹无法算 added/removed）。
+- **注入点**：`crates/cordis-agent/src/imp.rs` 的 `AgentSession::respond_loop`
+  在 `compact_history` **之后**、组装 `messages` 之前调用
+  `backend.capability_notice(self.capability_memo.as_ref())`，由
+  `apply_capability_notice` 把消息 push 进 `history`。数据来自 runtime 侧：
+  `RuntimeShellAgentBackend` 转发 `AgentToolHost::agent_capability_notice`，
+  `RuntimeHost` 实现读 `current_snapshot().capability_notice(previous)`，后者
+  读 `RuntimeSnapshot::capabilities(false)`（只读注册表，不 `dlopen`）。
+- **格式**：首次
+  `[capabilities] N plugins / M callable nodes, all reachable with invoke_plugin(plugin_path, node_id):`
+  加每个插件的 `path: id, id` 行；变化时首行
+  `[capabilities changed] added: path::id, ...`，有消失项时再加一行
+  `removed: path::id, ...`，两侧都为空则不追加。不列 `summary`。消息是普通 `{role:"user", content}`，稳定前缀
+  `[capabilities]` / `[capabilities changed]` 就是来源标记，
+  `capability_notice_kind` 据此识别。
+- **幂等**：`capability_memo: Option<CapabilityMemo>` 存在 `AgentSession` 上
+  （随 `AgentSessionSnapshot` 持久化，`serde(default)` 兼容旧快照）。同一
+  指纹不追加，所以重试 / canary 重放不会重复；指纹变了但集合没变只刷新 memo。
+- **压缩重置**：`install_memory`（摘要成功与截断兜底共用）清空 memo，于是
+  压缩后的下一次请求重新追加全量。`AgentSession::reset` 同样清空。
+- **节点顺序**：保留插件 `interfaces.json` 的声明顺序（与 3.49 的格式示例一致），
+  不按 id 重排；指纹仍对排序副本取哈希。
+- **测试**：`capability_manifest` 单测（全量格式、过滤不可调用节点、增量只含
+  变化项、集合相同不追加、声明顺序不影响指纹）；`host::tests` 用合成 docs
+  验证 `capabilities(false)` 的声明顺序与 `RuntimeSnapshot::capability_notice`；
+  `cordis-agent` 用假 backend 跑完整请求（首次全量、二次不追加、注册表变化只
+  追增量、重试一次、压缩后重新全量、快照往返）。
+
+### 3.51 搜索不再把整行当结果 + spill 总量上限（2026-12-24）
+
+**事故**：12-15 与 12-19 共四次进程被 OOM 杀（anon-rss 10.4–11.7 GB）。时间上
+都紧跟一次 `search_code path=data` / `fs_search path=data/spill`。根因是工具输出
+落盘到 `data/spill` 时是**一整行**（最大 48 MB），而两条搜索路径都把文件整个
+`read_to_string`，再把匹配到的"行"原样塞进结果，最多 40（kernel）/ 200（filesystem）
+条。搜一次 spill 目录即可在内存里堆到数 GB，随后 OOM killer 杀进程——健康行
+因此显示"从未收到入站消息"（计数自重启起）。
+
+**改动**：
+
+- `crates/cordis-runtime/src/agent_tools.rs`（`agent_search_code`）与
+  `fixtures/plugins/filesystem/src/lib.rs`（`handle_fs_search`）：超过 4 MB 的文件
+  在读之前跳过；匹配行截断到 2000 字符并附 `… (N chars)`。小 spill 文件仍可搜。
+- `crates/cordis-runtime/src/spill_cleanup.rs`：在按龄清理之后追加总量上限，
+  从最旧的文件开始删，直到 `data/spill` 不超过 512 MB；`CORDIS_SPILL_MAX_TOTAL_MB`
+  可调，`0` 关闭。只清普通文件，符号链接与目录不参与计数或删除。
+- 首次启动清扫：`data/spill` 1.8 GB → 421 MB（swept 107 expired, kept 105）。
+
+**测试**：kernel 搜索（超大文件跳过、长行截断并带长度标记）；filesystem 插件
+搜索（同两条）；spill 上限（低于上限不动、超限先删最旧、缺目录、嵌套目录、
+符号链接不计数、stat 失败跳过、环境变量开关、`sweep_data_dir` 同时执行两条规则）。
 
 ## 4. 部分完成
 
