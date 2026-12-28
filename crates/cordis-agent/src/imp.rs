@@ -92,10 +92,17 @@ const EMPTY_RESPONSE_RETRIES: usize = 1;
 ///
 /// This is the **only** count-based limit left, and it is an extreme backstop
 /// that normal sessions never reach. History is governed by size (see
-/// [`COMPACT_AT_TOKENS`]); a session that keeps 8192 messages without ever
+/// [`COMPACT_AT_TOKENS`]); a session that keeps 4000 messages without ever
 /// crossing the token threshold is small enough to keep, and one that crosses
 /// the token threshold is compacted long before the count matters.
-const AGENT_HISTORY_MESSAGE_LIMIT: usize = 8192;
+///
+/// The number is below 4096 because a provider gateway can refuse a request by
+/// message count: 4096 short messages go through, 4100 of the same size get
+/// `400 request transform failed` — not a size limit, since the same 4096
+/// messages with a 1 MB addition still pass. The request sends two system
+/// messages and the current user message on top of history, so history is
+/// capped at 4000 to leave that headroom.
+const AGENT_HISTORY_MESSAGE_LIMIT: usize = 4000;
 
 /// The provider's context window.
 ///
@@ -771,6 +778,11 @@ impl AgentSession {
         // 判断在 compact_history 内部，未超阈值时连 provider 都不会碰；请求前
         // 检查的是**已持久化的历史重量**，不含这一轮还没落库的输入与工具输出。
         let _ = self.compact_history(Some(provider));
+        // 条数兜底也要在请求前跑一次：恢复出来的会话可能有超过上限的历史
+        // （`remember_exchange` 之后的 trim 只在上一次记录交换时生效），那种
+        // 会话下一条请求仍会被网关按条数拒掉。放在压缩之后，压缩省下的就不用
+        // 再裁。
+        self.trim_history();
 
         // 图片除 token 估算外还有一条独立的**字节**约束：保守的 token 折算
         // 不等于网关的请求体长度上限，所以仍按精确 base64 字节把历史里最老的
@@ -5434,6 +5446,30 @@ mod tests {
         assert_eq!(
             session.history_value(0).expect("user")["content"].as_str(),
             Some("hi")
+        );
+    }
+
+    /// 恢复出来的会话可能带着超过条数上限的历史（旧版上限 8192，或快照来自
+    /// 另一套配置）；那种会话的下一条请求仍要先把条数裁到上限之内，而不是等
+    /// 这一轮记录完交换才裁——网关按 4096 条拒掉请求时，那一轮根本走不到结尾。
+    #[test]
+    fn an_over_limit_restored_history_is_trimmed_before_the_next_request() {
+        let provider = FakeLlmProvider::new(vec![assistant_reply("ok")]);
+        let mut session = ShellAgentSession::new(LlmApiConfig::default()).expect("build session");
+        for i in 0..(AGENT_HISTORY_MESSAGE_LIMIT + 17) {
+            session
+                .inner
+                .history
+                .push(json!({"role": "user", "content": format!("u{i}")}));
+        }
+        session
+            .respond_via(&EMPTY_FAKE_HOST, "test-session-1", "hi", &provider)
+            .expect("agent reply");
+        let bodies = provider.seen_bodies.lock().expect("bodies");
+        let count = bodies[0]["messages"].as_array().expect("messages").len();
+        assert!(
+            count <= AGENT_HISTORY_MESSAGE_LIMIT + 3,
+            "request carried {count} messages, over the backstop"
         );
     }
 
