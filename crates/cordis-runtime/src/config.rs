@@ -220,6 +220,25 @@ impl LlmApiConfig {
     /// kernel 构造；也**不含明文 api_key**：该结构体会被序列化进插件调用的
     /// payload，带上密钥等于扩大日志与崩溃快照的泄露面，插件按 `api_key_env`
     /// 在请求时自行从环境读取。
+    /// Adopt the transport half of `current` — where requests go and how they
+    /// authenticate.
+    ///
+    /// A session snapshot records the whole config, including `base_url` and
+    /// `api_key_env`, so restoring a session after the provider moved kept
+    /// sending requests at the old endpoint (and reading the old key variable)
+    /// until every snapshot was edited by hand. Those fields describe *the
+    /// deployment*, not the session: when a session comes back from disk, they
+    /// follow the config that booted. `model` / `temperature` / `max_tokens`
+    /// stay with the snapshot — those are the request shape the session chose.
+    pub fn adopt_transport_from(&mut self, current: &LlmApiConfig) {
+        self.base_url = current.base_url.clone();
+        self.api_key_env = current.api_key_env.clone();
+        self.organization = current.organization.clone();
+        self.project = current.project.clone();
+        self.timeout_ms = current.timeout_ms;
+        self.stream_timeout_secs = current.stream_timeout_secs;
+    }
+
     pub fn to_transport(&self) -> cordis_plugin_sdk::llm::LlmTransportConfig {
         cordis_plugin_sdk::llm::LlmTransportConfig {
             base_url: self.base_url.clone(),
@@ -678,6 +697,49 @@ mod load_tests {
             cfg.snapshot_retention(),
             std::time::Duration::from_secs(6 * 3_600)
         );
+    }
+
+    /// Restoring a session with the old provider must move to the new endpoint
+    /// and key variable while keeping the request shape the session recorded.
+    #[test]
+    fn adopting_transport_takes_the_endpoint_and_leaves_the_request_shape() {
+        let mut snapshot = LlmApiConfig {
+            provider: "deepseek".to_string(),
+            base_url: "https://api.deepseek.com/beta".to_string(),
+            api_key_env: "DEEPSEEK_API_KEY".to_string(),
+            model: "deepseek-flash".to_string(),
+            temperature: 0.2,
+            max_tokens: 384_000,
+            timeout_ms: 1_200_000,
+            stream_timeout_secs: 60,
+            organization: Some("old-org".to_string()),
+            project: None,
+            api_key: None,
+        };
+        let current = LlmApiConfig {
+            provider: "deepseek".to_string(),
+            base_url: "http://127.0.0.1:8792/v1".to_string(),
+            api_key_env: "DEEPSEEK_GATEWAY_TOKEN".to_string(),
+            model: "other-model".to_string(),
+            temperature: 0.9,
+            max_tokens: 1024,
+            timeout_ms: 30_000,
+            stream_timeout_secs: 5,
+            organization: None,
+            project: Some("proj".to_string()),
+            api_key: None,
+        };
+        snapshot.adopt_transport_from(&current);
+        assert_eq!(snapshot.base_url, "http://127.0.0.1:8792/v1");
+        assert_eq!(snapshot.api_key_env, "DEEPSEEK_GATEWAY_TOKEN");
+        assert_eq!(snapshot.organization, None);
+        assert_eq!(snapshot.project.as_deref(), Some("proj"));
+        assert_eq!(snapshot.timeout_ms, 30_000);
+        assert_eq!(snapshot.stream_timeout_secs, 5);
+        // The session keeps what it chose for the request itself.
+        assert_eq!(snapshot.model, "deepseek-flash");
+        assert_eq!(snapshot.temperature, 0.2);
+        assert_eq!(snapshot.max_tokens, 384_000);
     }
 
     #[test]

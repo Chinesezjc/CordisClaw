@@ -2008,7 +2008,14 @@ impl RuntimeHost {
                         format!("[crash-recovery] parse failed for {}: {e}", path.display())
                     })
                 })
-                .and_then(|snapshot| {
+                .and_then(|mut snapshot| {
+                    // The snapshot's transport is the deployment's, not the
+                    // session's: refresh it from the config that booted so a
+                    // moved provider applies to every restored session instead
+                    // of only the ones created after the move.
+                    snapshot
+                        .config
+                        .adopt_transport_from(&self.config_value().llm_api);
                     crate::agent_loop::agent_loop()
                         .ok_or_else(crate::agent_loop::missing_loop_error)
                         .and_then(|installed| installed.restore(snapshot))

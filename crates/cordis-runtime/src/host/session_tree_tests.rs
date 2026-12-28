@@ -595,6 +595,57 @@ fn seed_orphan_snapshot(fixtures: &Path, session_id: &str) {
     .expect("write snapshot");
 }
 
+/// A snapshot written by a previous deployment still points at the provider
+/// that was in use then. Restoring it must follow the config that booted — the
+/// endpoint and the key variable are the deployment's, not the session's —
+/// while the request shape it chose (model here) stays.
+#[test]
+#[serial]
+fn a_restored_session_adopts_the_current_llm_transport() {
+    let (_temp, fixtures) = setup_fixture(true);
+    let sessions = fixtures
+        .parent()
+        .expect("fixtures has a parent")
+        .join("data/sessions");
+    fs::create_dir_all(&sessions).expect("sessions dir");
+    let snapshot = AgentSessionSnapshot {
+        kind: "runtime_shell".to_string(),
+        config: LlmApiConfig {
+            base_url: "https://old.example/v1".to_string(),
+            api_key_env: "OLD_PROVIDER_KEY".to_string(),
+            model: "old-model".to_string(),
+            timeout_ms: 1,
+            ..LlmApiConfig::default()
+        },
+        history: Vec::new(),
+        transcript: Vec::new(),
+        completed_turns: 0,
+        estimated_tokens: 0,
+        require_end_tool: false,
+        soul_key: String::new(),
+    };
+    fs::write(
+        sessions.join("agent-session-restored-1.json"),
+        serde_json::to_vec(&snapshot).expect("snapshot json"),
+    )
+    .expect("write snapshot");
+
+    let host = RuntimeHost::boot(&fixtures).expect("boot with a restored session");
+    let live = host.config_value().llm_api;
+    let restored = host
+        .agent_sessions
+        .lock()
+        .expect("sessions")
+        .get("agent-session-restored-1")
+        .expect("session recovered")
+        .session
+        .to_snapshot();
+    assert_eq!(restored.config.base_url, live.base_url);
+    assert_eq!(restored.config.api_key_env, live.api_key_env);
+    assert_eq!(restored.config.timeout_ms, live.timeout_ms);
+    assert_eq!(restored.config.model, "old-model");
+}
+
 #[test]
 #[serial]
 fn a_recovered_history_session_is_invisible_until_it_is_actually_used() {

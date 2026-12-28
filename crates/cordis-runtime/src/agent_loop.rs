@@ -215,7 +215,7 @@ pub mod test_loop {
         fn to_snapshot(&self) -> AgentSessionSnapshot {
             AgentSessionSnapshot {
                 kind: self.kind.clone(),
-                config: LlmApiConfig::default(),
+                config: self.config.clone(),
                 history: Vec::new(),
                 transcript: Vec::new(),
                 completed_turns: 0,
