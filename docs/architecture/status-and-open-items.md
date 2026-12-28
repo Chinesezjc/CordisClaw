@@ -2,7 +2,7 @@
 
 ## 1. 判定口径
 
-- 本文基于当前仓库现状整理，最近更新：2026-12-24。
+- 本文基于当前仓库现状整理，最近更新：2026-12-28。
 - 历史规划蓝图已经吸收进 [design-blueprint.md](./design-blueprint.md)，因此本文结论来自三类证据的交叉比对：
   - 设计蓝图：[design-blueprint.md](./design-blueprint.md)
   - 架构文档：[system-overview.md](./system-overview.md)、[contracts-and-loading.md](./contracts-and-loading.md)、[runtime-semantics.md](./runtime-semantics.md)、[maintenance-guide.md](./maintenance-guide.md)
@@ -1792,6 +1792,29 @@ security 回归测试覆盖）；agent lib 断言 spec
 **测试**：kernel 搜索（超大文件跳过、长行截断并带长度标记）；filesystem 插件
 搜索（同两条）；spill 上限（低于上限不动、超限先删最旧、缺目录、嵌套目录、
 符号链接不计数、stat 失败跳过、环境变量开关、`sweep_data_dir` 同时执行两条规则）。
+
+### 3.52 恢复会话时跟随当前配置的传输段（2026-12-28）
+
+**事故**：DeepSeek 余额耗尽（402）后把 `config/llm_api.yaml` 的 `base_url` 与
+`api_key_env` 改到本机网关，重启后请求**仍发往旧端点**——693 个 session
+快照各自存了一份 `LlmApiConfig`，恢复时照抄快照里的 `base_url` /
+`api_key_env`。只能停服务手工改 690 个 JSON 文件。
+
+**改动**：
+
+- `LlmApiConfig::adopt_transport_from(&mut self, current)`（`config.rs`）：
+  只采纳传输段（`base_url` / `api_key_env` / `organization` / `project` /
+  `timeout_ms` / `stream_timeout_secs`）。`model` / `temperature` /
+  `max_tokens` 留在快照里——那是会话选定的请求形状。
+- `detect_crash_and_recover`（`host/mod.rs`）：恢复每个快照前调用它，
+  用**本次启动**的 `config_value().llm_api` 覆盖传输段。
+- 测试替身 `TestSession::to_snapshot` 改为返回自己的 `self.config`
+  （原来返回 `LlmApiConfig::default()`，把恢复后的配置藏在默认值后面）。
+
+**测试**：`adopt_transport_from` 的字段级单测（传输段换了、请求形状没换）；
+`a_restored_session_adopts_the_current_llm_transport` 落盘一份旧端点快照、
+boot 后恢复的会话 base_url/api_key_env/timeout_ms 等于当前配置、model 仍是
+快照里的旧值。
 
 ## 4. 部分完成
 
