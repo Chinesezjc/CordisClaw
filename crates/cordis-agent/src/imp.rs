@@ -124,6 +124,21 @@ pub const COMPACT_AT_TOKENS: usize = CONTEXT_WINDOW_TOKENS * 8 / 10;
 /// compaction is a rare event, not something every turn brushes against.
 pub const KEEP_RECENT_TOKENS: usize = CONTEXT_WINDOW_TOKENS * 3 / 10;
 
+/// Compact once the history carries this many messages, even when the token
+/// estimate is still below [`COMPACT_AT_TOKENS`].
+///
+/// A provider gateway may cap a request by message count rather than size —
+/// 4096 short messages passed, 4100 of the same length were refused. The
+/// summariser is how old history leaves without being thrown away, so it has to
+/// run before the count reaches that ceiling. With [`KEEP_RECENT_MESSAGES`] at
+/// 2000 the post-compaction history sits well under 4096.
+pub const COMPACT_AT_MESSAGES: usize = 3000;
+
+/// Upper bound on how many recent messages compaction keeps, whatever their
+/// token weight — the counterweight to a token budget that can be spent by very
+/// few messages.
+pub const KEEP_RECENT_MESSAGES: usize = 2000;
+
 /// Failure fallback: never keep fewer than this many recent messages...
 const COMPACT_FAILURE_KEEP_MESSAGES: usize = 20;
 /// ...and never keep fewer than this many recent tokens (whichever is larger).
@@ -385,12 +400,16 @@ fn truncate_chars(text: &str, max: usize) -> String {
 /// 最近消息的起点：从尾部往前累加，保留不超过 `budget` token 的原文。
 ///
 /// 至少保留一条消息：单条就超过预算时也留住它，否则压缩会把对话清空。
-fn keep_recent_start(history: &[Value], budget: usize) -> usize {
+fn keep_recent_start(history: &[Value], budget: usize, max_messages: usize) -> usize {
     let mut start = history.len();
     let mut spent = 0;
     while start > 0 {
         let cost = estimate_message_tokens(&history[start - 1]);
-        if spent > 0 && spent + cost > budget {
+        // Two budgets: tokens, and a message count. A gateway can cap requests by
+        // message count (4096 seen) regardless of how small the messages are;
+        // stopping at `max_messages` leaves headroom even when every message is
+        // a token.
+        if spent > 0 && (spent + cost > budget || history.len() - start >= max_messages) {
             break;
         }
         spent += cost;
@@ -774,7 +793,8 @@ impl AgentSession {
             });
         }
 
-        // 单一触发条件：`estimated_tokens` 超过 COMPACT_AT_TOKENS 就压缩一次。
+        // 触发条件：`estimated_tokens` 超过 COMPACT_AT_TOKENS，或条数超过
+        // COMPACT_AT_MESSAGES（网关会按条数拒收请求）。
         // 判断在 compact_history 内部，未超阈值时连 provider 都不会碰；请求前
         // 检查的是**已持久化的历史重量**，不含这一轮还没落库的输入与工具输出。
         let _ = self.compact_history(Some(provider));
@@ -1745,11 +1765,13 @@ impl AgentSession {
         self.history.get(index)
     }
 
-    /// 压缩历史：一个阈值、一次真摘要、永不清空。
+    /// 压缩历史：一次真摘要、永不清空。
     ///
-    /// 触发条件只有一条——`estimated_tokens > COMPACT_AT_TOKENS`。超过时把
-    /// "最老的那部分"（最近 [`KEEP_RECENT_TOKENS`] 之前的全部）渲染成文本交给
-    /// `provider` 摘要，用一条 assistant 记忆替换掉它们；最近的消息原样保留。
+    /// 触发条件有两条，任一满足即可：`estimated_tokens > COMPACT_AT_TOKENS`，
+    /// 或消息条数超过 [`COMPACT_AT_MESSAGES`]（网关会按条数拒收请求）。
+    /// 触发后把"最老的那部分"（最近 [`KEEP_RECENT_TOKENS`] / 至多
+    /// [`KEEP_RECENT_MESSAGES`] 条之前的全部）渲染成文本交给 `provider` 摘要，
+    /// 用一条 assistant 记忆替换掉它们；最近的消息原样保留。
     ///
     /// `provider` 为 `None` 或摘要调用失败 / 返回空时，退回旧的截断拼贴，但保留
     /// 最后 [`COMPACT_FAILURE_KEEP_MESSAGES`] 条与
@@ -1760,10 +1782,12 @@ impl AgentSession {
     /// 调用直接 no-op，不会再次调用 provider。
     pub fn compact_history(&mut self, provider: Option<&dyn LlmProvider>) -> (usize, usize) {
         let before = self.history.len();
-        if self.estimated_tokens <= COMPACT_AT_TOKENS {
+        let over_tokens = self.estimated_tokens > COMPACT_AT_TOKENS;
+        let over_messages = self.history.len() > COMPACT_AT_MESSAGES;
+        if !over_tokens && !over_messages {
             return (before, before);
         }
-        let keep_from = keep_recent_start(&self.history, KEEP_RECENT_TOKENS);
+        let keep_from = keep_recent_start(&self.history, KEEP_RECENT_TOKENS, KEEP_RECENT_MESSAGES);
         // 0 条可压（单条消息就超过保留预算），或旧消息只剩上次的记忆：再压
         // 只会把记忆本身摘要一遍，没有新信息可提炼。
         if keep_from == 0 || (keep_from == 1 && is_compact_memory(&self.history[0])) {
@@ -5454,7 +5478,8 @@ mod tests {
     /// 这一轮记录完交换才裁——网关按 4096 条拒掉请求时，那一轮根本走不到结尾。
     #[test]
     fn an_over_limit_restored_history_is_trimmed_before_the_next_request() {
-        let provider = FakeLlmProvider::new(vec![assistant_reply("ok")]);
+        // First reply is the compaction summary, second is the turn itself.
+        let provider = FakeLlmProvider::new(vec![assistant_reply("记忆"), assistant_reply("ok")]);
         let mut session = ShellAgentSession::new(LlmApiConfig::default()).expect("build session");
         for i in 0..(AGENT_HISTORY_MESSAGE_LIMIT + 17) {
             session
@@ -6642,18 +6667,51 @@ mod tests {
     /// `keep_recent_start`：至少保留一条；单条就超预算时也留住它。
     #[test]
     fn keep_recent_start_always_keeps_at_least_one_message() {
-        assert_eq!(keep_recent_start(&[], 10), 0);
+        assert_eq!(keep_recent_start(&[], 10, usize::MAX), 0);
         let two = vec![
             json!({ "role": "user", "content": "abcd" }),
             json!({ "role": "user", "content": "efgh" }),
         ];
-        assert_eq!(keep_recent_start(&two, 100), 0);
-        assert_eq!(keep_recent_start(&two, 2), 1);
+        assert_eq!(keep_recent_start(&two, 100, usize::MAX), 0);
+        assert_eq!(keep_recent_start(&two, 2, usize::MAX), 1);
         let one_huge = vec![
             json!({ "role": "user", "content": "abcd" }),
             json!({ "role": "user", "content": "x".repeat(4_000) }),
         ];
-        assert_eq!(keep_recent_start(&one_huge, 0), 1);
+        assert_eq!(keep_recent_start(&one_huge, 0, usize::MAX), 1);
+    }
+
+    /// 消息条数也是一条预算：token 再宽，最近消息也最多留 `KEEP_RECENT_MESSAGES` 条。
+    #[test]
+    fn keep_recent_start_stops_at_the_message_budget() {
+        let many: Vec<Value> = (0..30)
+            .map(|i| json!({ "role": "user", "content": format!("m{i}") }))
+            .collect();
+        assert_eq!(keep_recent_start(&many, usize::MAX, 10), 20);
+    }
+
+    /// 条数超过 `COMPACT_AT_MESSAGES` 时，即使 token 没到阈值也要摘要——网关按
+    /// 条数拒收请求，压缩是让旧历史活着离开的唯一方式。
+    #[test]
+    fn compact_triggers_on_message_count_below_the_token_threshold() {
+        let mut session = AgentSession::new(test_config(), "runtime_shell").unwrap();
+        for i in 0..(COMPACT_AT_MESSAGES + 100) {
+            session
+                .history
+                .push(json!({"role": "user", "content": format!("u{i}")}));
+        }
+        session.recount_tokens();
+        assert!(
+            session.estimated_tokens < COMPACT_AT_TOKENS,
+            "sanity: token trigger must not explain the compaction"
+        );
+        let provider = FakeLlmProvider::new(vec![assistant_reply("记忆")]);
+
+        let (old_len, new_len) = session.compact_history(Some(&provider));
+
+        assert_eq!(old_len, COMPACT_AT_MESSAGES + 100);
+        assert!(new_len <= KEEP_RECENT_MESSAGES + 1, "kept {new_len}");
+        assert_eq!(provider.seen_bodies.lock().expect("seen").len(), 1);
     }
 
     /// `fallback_keep_start`：20 条与 8k token 取较大者。
