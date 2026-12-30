@@ -1831,6 +1831,18 @@ user 的余量）；`respond_loop` 在组装请求前也调一次 `trim_history(
 **代价**：那个群最老的 ~1577 条历史被裁掉；压缩仍是按 token 触发，所以这次没有
 摘要兜住它们。
 
+### 3.54 条数只是触发条件，压的还是 token 摘要（2026-12-30）
+
+3.53 把条数兜底降到 4000 后，超限会话是**静默丢最老的消息**。现在压缩多一条触发
+条件：`history.len() > COMPACT_AT_MESSAGES`（3000）也走 `compact_history`——真摘要
+仍然按 token 预算（`KEEP_RECENT_TOKENS` = 300k），最近窗口同时受
+`KEEP_RECENT_MESSAGES`（2000 条）约束，避免"每条很短所以 token 没超、条数超了"
+撑破 4096 条；4000 条兜底留作压不动时的最后一道。
+
+实测（那个 4001 条的群会话）：`agent_compact removed=2000 kept=2001
+tokens_before=526644 tokens_after=245348 summary_chars=1317`，随后请求
+`messages=2005`，不再 400。
+
 ## 4. 部分完成
 
 ### 4.1 Execution engine 有正式入口，数据面验证不足
