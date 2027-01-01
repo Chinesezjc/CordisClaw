@@ -70,9 +70,19 @@ fn staging_path(root: &Path, name: &str) -> PathBuf {
 
 /// kernel 的下载入口：取回字节后**顺带**落进内容寻址缓存。
 ///
+/// 只对 `http://` / `https://` 真正下载；其他值当作本机缓存地址
+/// （`data/media/<name>`），走 [`resolve_path`] 校验后直接读盘，读失败返回
+/// `read <path>: <err>`。这样 QQ 插件已经落盘的图片不必再回源。
+///
 /// 缓存写失败只记一行日志、不影响本次请求——图片已经在内存里了，缓存是
 /// "以后还能取回"的额外保障，不是发图的前置条件。
 pub fn fetch_and_cache(url: &str, timeout_ms: u64, cache_dir: &Path) -> Result<Vec<u8>, String> {
+    // 非 http(s) 视为本机缓存地址：QQ 插件会把图片字节落到 `data/media/<sha256>`，
+    // 直接读回来即可，别再往网络上撞一次。
+    if !(url.starts_with("http://") || url.starts_with("https://")) {
+        let file = resolve_path(cache_dir, url)?;
+        return std::fs::read(&file).map_err(|err| format!("read {}: {err}", file.display()));
+    }
     let bytes = crate::image_input::fetch_http(url, timeout_ms)?;
     if let Err(err) = store(cache_dir, &bytes) {
         eprintln!("image_cache: store failed for {url}: {err}");
@@ -374,6 +384,42 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let err = fetch_and_cache("http://127.0.0.1:1/x.png", 200, dir.path()).expect_err("fail");
         assert!(err.starts_with("request:"), "err={err}");
+    }
+
+    /// 非 http(s) 视为本机缓存地址：直接读盘，不再走网络。
+    #[test]
+    fn fetch_and_cache_reads_a_local_media_path() {
+        let dir = media_root();
+        let root = dir.path().join("media");
+        store(&root, PNG).expect("store");
+        let rel = placeholder_path(&digest_hex(PNG));
+        let bytes = fetch_and_cache(&rel, 2_000, &root).expect("local read");
+        assert_eq!(bytes, PNG);
+    }
+
+    #[test]
+    fn fetch_and_cache_reports_a_missing_local_media_file() {
+        let dir = media_root();
+        let root = dir.path().join("media");
+        let err = fetch_and_cache("data/media/ffffffff", 2_000, &root).expect_err("missing");
+        let cond = err.starts_with("read ");
+        assert!(cond, "err={err}");
+        assert!(err.contains("ffffffff"), "err={err}");
+    }
+
+    #[test]
+    fn fetch_and_cache_rejects_traversal_and_absolute_media_paths() {
+        let dir = media_root();
+        let root = dir.path().join("media");
+        for path in [
+            "data/media/../secret.png",
+            "/etc/passwd",
+            "data/media/sub/x.png",
+        ] {
+            let err = fetch_and_cache(path, 2_000, &root).expect_err(path);
+            let cond = err.starts_with("path must be data/media/<sha256>");
+            assert!(cond, "{path}: {err}");
+        }
     }
 
     #[test]

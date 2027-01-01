@@ -3,7 +3,207 @@
   "plugin_path": "vision",
   "plugin_version": "0.1.0",
   "abi_version": 2,
-  "command_name": null,
-  "nodes": [],
+  "command_name": "Vision",
+  "nodes": [
+    {
+      "id": "ocr_image",
+      "summary": "Read the text out of one local picture with tesseract (chi_sim+eng). Useful for screenshots, chat bubbles, posters and scanned pages where the agent needs the exact wording instead of a description. The image must already be on this host: a file under the system temp directory or a data/media/<sha256> cache entry. Returns the recognized text, trimmed; an empty string means the picture had no readable text.",
+      "input_schema": {
+        "type": "object",
+        "required": [
+          "node_id",
+          "image"
+        ],
+        "properties": {
+          "node_id": {
+            "type": "string",
+            "const": "ocr_image"
+          },
+          "image": {
+            "type": "string",
+            "description": "Local image path: a temp-dir file or a data/media/<sha256> cache entry. URLs are rejected with 'unsupported url' and missing files with 'image not found'."
+          }
+        }
+      },
+      "output_schema": {
+        "type": "object",
+        "properties": {
+          "ok": {
+            "type": "boolean"
+          },
+          "image": {
+            "type": "string",
+            "description": "The local path that was read"
+          },
+          "text": {
+            "type": "string",
+            "description": "Recognized text, trimmed; empty when nothing was readable"
+          },
+          "error": {
+            "type": "string"
+          }
+        }
+      },
+      "side_effects": [
+        "reads one local image file from the temp dir or the data/media cache",
+        "writes a scratch copy under the system temp directory",
+        "runs the tesseract binary on this host"
+      ],
+      "failure_modes": [
+        "URL instead of a local path (error contains 'unsupported url')",
+        "local image missing (error contains 'image not found')",
+        "path outside the temp dir and the data/media cache",
+        "tesseract not installed (error contains 'tesseract unavailable')",
+        "tesseract exited non-zero"
+      ],
+      "node_type": "router",
+      "agent_accessible": true
+    },
+    {
+      "id": "video_frames",
+      "summary": "Sample 1-16 still frames out of one local video with ffmpeg and write them as data/media/frame_<i>.png, so the agent can look at a clip it cannot read directly: pass each returned path to view_image. Frames are spread evenly across the clip (one per second from the start when the duration cannot be read).",
+      "input_schema": {
+        "type": "object",
+        "required": [
+          "node_id",
+          "video"
+        ],
+        "properties": {
+          "node_id": {
+            "type": "string",
+            "const": "video_frames"
+          },
+          "video": {
+            "type": "string",
+            "description": "Local video path. URLs are rejected with 'unsupported url' and missing files with 'video not found'."
+          },
+          "frames": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 16,
+            "description": "How many stills to extract (default 4)."
+          }
+        }
+      },
+      "output_schema": {
+        "type": "object",
+        "properties": {
+          "ok": {
+            "type": "boolean"
+          },
+          "video": {
+            "type": "string",
+            "description": "The local video path that was read"
+          },
+          "frames": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Written frame paths, data/media/frame_<i>.png, in clip order"
+          },
+          "error": {
+            "type": "string"
+          }
+        }
+      },
+      "side_effects": [
+        "writes up to 16 PNG frames under data/media/frame_<i>.png",
+        "runs the ffmpeg binary on this host"
+      ],
+      "failure_modes": [
+        "URL instead of a local path (error contains 'unsupported url')",
+        "local video missing (error contains 'video not found')",
+        "ffmpeg missing or unusable (the error starts with 'ffmpeg unavailable', then names the OS error, the exact PATH searched and the binary 'ffmpeg', and lists apt-get/dnf/brew install hints plus a note that on Windows ffmpeg must be on %PATH%)",
+        "frames outside 1..=16",
+        "data/media not writable",
+        "ffmpeg could not decode a frame"
+      ],
+      "node_type": "router",
+      "agent_accessible": true
+    },
+    {
+      "id": "shrink_image",
+      "summary": "Re-encode one local picture as a JPEG that fits a byte budget, so an oversized screenshot or photo can be sent where a small upload limit applies. The picture is decoded with the image crate and tried on a (long edge, quality) ladder — 1568px/85, 1568/75, 1568/60, 1024/70, 768/65, 512/60 — stopping at the first JPEG whose length fits max_bytes. The bytes are written to data/media/<sha256>.jpg and the returned path can be handed to another local-image node. The image must already be on this host: a temp-dir file or a data/media/<sha256> cache entry.",
+      "input_schema": {
+        "type": "object",
+        "required": [
+          "node_id",
+          "image"
+        ],
+        "properties": {
+          "node_id": {
+            "type": "string",
+            "const": "shrink_image"
+          },
+          "image": {
+            "type": "string",
+            "description": "Local image path: a temp-dir file or a data/media/<sha256> cache entry. URLs are rejected with 'unsupported url' and missing files with 'image not found'."
+          },
+          "max_bytes": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Byte budget for the produced JPEG (default 1000000). When no rung of the ladder fits, the call fails with 'cannot shrink below max_bytes'."
+          },
+          "max_edge": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Long-edge cap in pixels for the first attempt (default 1568). The smaller fallback rungs still apply, so this only widens the search."
+          }
+        }
+      },
+      "output_schema": {
+        "type": "object",
+        "properties": {
+          "ok": {
+            "type": "boolean"
+          },
+          "image": {
+            "type": "string",
+            "description": "The local path that was read"
+          },
+          "path": {
+            "type": "string",
+            "description": "Written JPEG path: data/media/<sha256>.jpg"
+          },
+          "sha256": {
+            "type": "string",
+            "description": "'sha256:' followed by the hex digest of the written bytes"
+          },
+          "bytes": {
+            "type": "integer",
+            "description": "Size of the written JPEG in bytes"
+          },
+          "mime": {
+            "type": "string",
+            "const": "image/jpeg"
+          },
+          "width": {
+            "type": "integer",
+            "description": "Pixel width of the written JPEG"
+          },
+          "height": {
+            "type": "integer",
+            "description": "Pixel height of the written JPEG"
+          },
+          "error": {
+            "type": "string"
+          }
+        }
+      },
+      "side_effects": [
+        "writes one <sha256>.jpg under data/media"
+      ],
+      "failure_modes": [
+        "unsupported url",
+        "image not found",
+        "cannot decode image",
+        "cannot shrink below max_bytes",
+        "data/media not writable"
+      ],
+      "node_type": "router",
+      "agent_accessible": true
+    }
+  ],
   "system_hint": null
 }

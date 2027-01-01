@@ -94,6 +94,12 @@ while IFS= read -r d; do
   [ -n "$(find "$d" -maxdepth 0 -mmin +"$stale_after_min" 2>/dev/null || true)" ] && dirs+=("$d")
 done < <(ls -d /tmp/.tmp* 2>/dev/null || true)
 
+# 去重：`fixtures/plugins/target` 既被显式加入，又会被上面的 `find` 枚举到，
+# 不去重会把它的体积算两遍（实测把 32G 报成 42G）。
+if [ "${#dirs[@]}" -gt 0 ]; then
+  mapfile -t dirs < <(printf '%s\n' "${dirs[@]}" | sort -u)
+fi
+
 if [ "${#dirs[@]}" -eq 0 ]; then
   echo "nothing to clean — no build artifact directory found"
   df -h "$root" | tail -1

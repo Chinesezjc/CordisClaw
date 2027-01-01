@@ -9,7 +9,7 @@ crate-type = ["rlib", "dylib"]
 [package.metadata.cordis]
 plugin_path = "vision"
 abi_kind = "rust"
-declared_nodes = []
+declared_nodes = ["ocr_image", "video_frames", "shrink_image"]
 children = []
 
 [package.metadata.cordis.abi_fingerprint]
@@ -23,3 +23,5 @@ ureq = { version = "2.12", default-features = false, features = ["tls"] }
 url = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif", "bmp"] }
+sha2 = "0.10"

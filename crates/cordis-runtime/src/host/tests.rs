@@ -1168,3 +1168,109 @@ fn execute_registered_target_records_failure_trace_when_invoke_errs() {
         Some(&NodeOutcome::Failure)
     );
 }
+
+// ─────────────── on-demand capability manifest ──────────────────────
+
+/// A snapshot whose two plugin docs carry callable and private nodes.
+///
+/// The docs declare `vision` in `interfaces.json` order with a private helper
+/// in the middle, so the manifest must keep the declaration order and drop the
+/// helper; `emptyplug` declares only a private node and must vanish entirely.
+fn snapshot_with_manifest_docs() -> super::RuntimeSnapshot {
+    use crate::core::models::{ArtifactKind, PluginDocs};
+    use cordis_plugin_sdk::{AbiFingerprint, NodeDoc, NodeType};
+
+    fn doc(id: &str, accessible: bool) -> NodeDoc {
+        NodeDoc {
+            id: id.to_string(),
+            summary: format!("summary for {id}"),
+            input_schema: serde_json::json!({ "type": "object" }),
+            output_schema: serde_json::json!({ "type": "object" }),
+            side_effects: Vec::new(),
+            failure_modes: Vec::new(),
+            node_type: NodeType::Task,
+            agent_accessible: accessible,
+        }
+    }
+
+    let vision = PluginDocs {
+        plugin_id: "vision".to_string(),
+        plugin_path: "vision".to_string(),
+        plugin_version: "0.1.0".to_string(),
+        abi_version: 2,
+        command_name: None,
+        nodes: vec![
+            doc("ocr_image", true),
+            doc("vision_private_helper", false),
+            doc("video_frames", true),
+            doc("shrink_image", true),
+        ],
+        system_hint: None,
+    };
+    let empty = PluginDocs {
+        plugin_id: "emptyplug".to_string(),
+        plugin_path: "emptyplug".to_string(),
+        plugin_version: "0.1.0".to_string(),
+        abi_version: 2,
+        command_name: None,
+        nodes: vec![doc("hidden", false)],
+        system_hint: None,
+    };
+
+    let plugin_registry = crate::plugin::registry::PluginRegistry::default();
+    for docs in [&vision, &empty] {
+        plugin_registry.insert_loaded(
+            docs.plugin_path.clone(),
+            None,
+            true,
+            std::collections::BTreeSet::new(),
+            docs.clone(),
+            PathBuf::from("/nonexistent/cordis-manifest.dylib"),
+            ArtifactKind::Dylib,
+            AbiFingerprint::current_build("crate_manifest_v1", "api_v2"),
+            None,
+        );
+    }
+    let mut node_registry = crate::plugin::registry::NodeRegistry::default();
+    for docs in [&vision, &empty] {
+        node_registry
+            .register_from_docs(&docs.plugin_path, docs)
+            .expect("register manifest node");
+    }
+    let doc_registry =
+        crate::service::doc_registry::DocRegistry::from_plugin_registry(&plugin_registry);
+    let graph_registry = crate::service::graph_registry::GraphRegistry::from_registries(
+        &plugin_registry,
+        &node_registry,
+    );
+    super::runtime_snapshot_from_output(
+        crate::plugin::loader::LoadOutput {
+            execution_id: "snapshot-manifest".to_string(),
+            plugin_registry,
+            node_registry,
+            doc_registry,
+            graph_registry,
+            context: crate::context::RuntimeContext::default(),
+            metrics: crate::plugin::loader::LoaderMetrics::default(),
+        },
+        PathBuf::from("/tmp/cordis-manifest-staged"),
+        BTreeMap::new(),
+    )
+}
+
+#[test]
+fn capability_notice_keeps_declaration_order_and_drops_private_nodes() {
+    let snapshot = snapshot_with_manifest_docs();
+    let notice = snapshot
+        .capability_notice(None)
+        .expect("the first request appends the full list");
+    assert_eq!(
+        notice.text.as_deref(),
+        Some(
+            "[capabilities] 1 plugins / 3 callable nodes, all reachable with invoke_plugin(plugin_path, node_id):\n\
+             vision: ocr_image, video_frames, shrink_image"
+        )
+    );
+    // No second manifest while the registry is unchanged.
+    assert!(snapshot.capability_notice(Some(&notice.memo)).is_none());
+}

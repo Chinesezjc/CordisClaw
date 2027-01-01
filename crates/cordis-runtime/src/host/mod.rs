@@ -157,9 +157,16 @@ impl RuntimeSnapshot {
                         summary: node.summary.trim().to_string(),
                     })
                     .collect();
-                // Callable first, then by id: the order is stable across boots
-                // so a model reading the list twice sees the same shape.
-                nodes.sort_by_key(|node| (!node.agent_accessible, node.id.clone()));
+                // The compact form (`full=false`) keeps the declaration order
+                // of `interfaces.json`: the on-demand capability manifest
+                // renders it verbatim (`vision: ocr_image, video_frames,
+                // shrink_image`; `filesystem: fs_read, fs_list, fs_search`).
+                // The diagnostic form groups callable nodes first so an
+                // operator reading the full tree finds the callable surface at
+                // the top.
+                if full {
+                    nodes.sort_by_key(|node| (!node.agent_accessible, node.id.clone()));
+                }
                 PluginCapabilities {
                     path,
                     loaded: plugin.loaded,

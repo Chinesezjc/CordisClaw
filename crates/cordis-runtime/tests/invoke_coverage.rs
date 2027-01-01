@@ -23,12 +23,12 @@
 //! fingerprint / docs.
 
 use cordis_plugin_sdk::{NodeDoc, NodeType};
+use cordis_runtime::agent_api::AgentToolHost;
 use cordis_runtime::core::error::RuntimeError;
 use cordis_runtime::core::models::{
     AbiFingerprint, ArtifactKind, PluginDocs, PluginExecution, PluginLoadResult,
     PluginUnavailableReason,
 };
-use cordis_runtime::agent_api::AgentToolHost;
 use cordis_runtime::host::{RuntimeHost, StartupInvocation};
 use cordis_runtime::plugin::artifact::sha256_file;
 use cordis_runtime::plugin::dynamic::{
@@ -2209,7 +2209,6 @@ fn supervisor_marks_a_service_failing_after_three_restarts() {
     host.stop_service_supervisor();
 }
 
-
 // ---------------------------------------------------------------------------
 // `get_kernel_status` capabilities: manifest-only, never a dlopen.
 // ---------------------------------------------------------------------------
@@ -2257,8 +2256,7 @@ fn kernel_status_capabilities_come_from_the_manifest_without_dlopen() {
 
     // Call the real tool, not just the host method: this is the surface the
     // agent sees when it asks "what can you do?".
-    let status =
-        AgentToolHost::agent_kernel_status(&host, false).expect("get_kernel_status tool");
+    let status = AgentToolHost::agent_kernel_status(&host, false).expect("get_kernel_status tool");
     let capabilities = &status["capabilities"];
 
     // Plugins are sorted by path.
@@ -2390,7 +2388,11 @@ fn kernel_status_capabilities_come_from_the_manifest_without_dlopen() {
     for plugin in capabilities["plugins"].as_array().expect("plugins array") {
         let path = plugin["path"].as_str().expect("plugin path");
         let expected = path == "cordis";
-        assert_eq!(plugin["loaded"], expected, "{path} loaded={}", plugin["loaded"]);
+        assert_eq!(
+            plugin["loaded"], expected,
+            "{path} loaded={}",
+            plugin["loaded"]
+        );
         assert_eq!(plugin["pinned"], false, "{path} must not be pinned");
     }
     assert_eq!(plugin_load_count("vision"), before_video_frames);

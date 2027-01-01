@@ -367,6 +367,15 @@ impl AgentToolHost for RuntimeHost {
         })
     }
 
+    /// Manifest-only read of the current registry (`capabilities(false)` opens
+    /// no dylib), diffed against what this session already appended.
+    fn agent_capability_notice(
+        &self,
+        previous: Option<&crate::capability_manifest::CapabilityMemo>,
+    ) -> Option<crate::capability_manifest::CapabilityNotice> {
+        self.current_snapshot().capability_notice(previous)
+    }
+
     fn agent_runtime_status(&self) -> Result<Value, RuntimeError> {
         to_json_value("runtime status", self.status())
     }

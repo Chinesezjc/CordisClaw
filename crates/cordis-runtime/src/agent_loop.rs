@@ -222,6 +222,7 @@ pub mod test_loop {
                 estimated_tokens: 0,
                 require_end_tool: false,
                 soul_key: String::new(),
+                capability_memo: None,
             }
         }
         fn respond(

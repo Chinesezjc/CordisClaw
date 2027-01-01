@@ -4,6 +4,17 @@
 # （不同用户可用不同 profile）；`fallback` 声明请求打穿后机械切换的
 # 备用 profile（L批，切换会记 kernel issue + 通知，不静默）。
 # 凭据建议只写 api_key_env（从环境变量读），不落明文。
+# 模型不接受 temperature 时（例如 GPT-6.x）写 `temperature: null`，
+# 请求体里就不会发送这个字段；省略该键时仍是 0.2。
+# `tool_protocol` 缺省是 dsml（文本方言）；写 native 时请求体带原生
+# `tools`，模型回结构化 tool_calls（DSH 的形状）。该值属于会话请求形状。
+# `wire_api` 缺省 chat；写 responses 时 provider 对 gpt-6 / gpt-5.6+ 走
+# `/v1/responses`（Chat Completions 不是 GPT-6 Astra 的 history cache 形状）；
+# DeepSeek 等在 provider 里按模型 gate 回退到 chat。该值属于传输配置。
+# `prompt_cache_control` 缺省 false；打开时 Responses transport 在最后一条历史
+# user 的 input_text 上打 `prompt_cache_breakpoint`，并带
+# `prompt_cache_options` / 稳定 `prompt_cache_key`。该开关也属于传输配置，
+# 恢复会话会跟随全局。
 profiles:
   default:
     provider: openai

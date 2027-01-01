@@ -281,6 +281,159 @@ fn unreachable_sink_degrades_to_non_streaming() {
     handle.join().ok();
 }
 
+fn request_with_wire(base_url: &str, body: serde_json::Value, wire_api: &str) -> String {
+    json!({
+        "node_id": "llm_complete",
+        "body": body,
+        "transport": {
+            "base_url": base_url,
+            "api_key_env": "LLM_OPENAI_TEST_KEY",
+            "timeout_ms": 5000,
+            "stream_timeout_secs": 5,
+            "wire_api": wire_api,
+            "prompt_cache_control": true,
+            "prompt_cache_key": "session-1"
+        }
+    })
+    .to_string()
+}
+
+/// GPT-6 Responses transport: developer prompt, cache breakpoint on the last
+/// history user, and a completed SSE response.
+#[test]
+fn responses_wire_streams_text_and_carries_cache_breakpoint() {
+    std::env::set_var("LLM_OPENAI_TEST_KEY", "sk-test");
+    let events = vec![
+        json!({"type": "response.output_text.delta", "delta": "Hel"}),
+        json!({"type": "response.output_text.delta", "delta": "lo"}),
+        json!({
+            "type": "response.completed",
+            "response": {
+                "id": "resp_1",
+                "status": "completed",
+                "output": [{
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{"type": "output_text", "text": "Hello"}]
+                }],
+                "usage": {
+                    "input_tokens": 10,
+                    "input_tokens_details": {"cached_tokens": 8, "cache_write_tokens": 2},
+                    "output_tokens": 2,
+                    "output_tokens_details": {"reasoning_tokens": 0},
+                    "total_tokens": 12
+                }
+            }
+        }),
+    ];
+    let (base, reqs, handle) = spawn_upstream(vec![(200, sse(&events))]);
+    let body = json!({
+        "model": "gpt-6.3-astra",
+        "max_tokens": 384_000,
+        "messages": [
+            {"role": "system", "content": "sys"},
+            {"role": "user", "content": "history"},
+            {"role": "assistant", "content": "answer"},
+            {"role": "user", "content": "current"}
+        ]
+    });
+    let out = invoke(request_with_wire(&base, body, "responses"));
+    assert_eq!(out["ok"], json!(true), "got: {out}");
+    assert_eq!(out["message"]["content"], json!("Hello"));
+    let captured: serde_json::Value =
+        serde_json::from_str(&reqs.recv_timeout(Duration::from_secs(5)).expect("request"))
+            .expect("json");
+    assert!(captured.get("messages").is_none());
+    assert_eq!(captured["input"][0]["role"], json!("developer"));
+    assert_eq!(
+        captured["input"][1]["content"][0]["prompt_cache_breakpoint"]["mode"],
+        json!("explicit")
+    );
+    assert_eq!(captured["prompt_cache_options"]["mode"], json!("explicit"));
+    assert_eq!(captured["prompt_cache_options"]["ttl"], json!("30m"));
+    assert_eq!(captured["prompt_cache_key"], json!("session-1"));
+    assert_eq!(captured["max_output_tokens"], json!(384_000));
+    assert_eq!(captured["store"], json!(false));
+    handle.join().ok();
+}
+
+/// GPT-6 Responses tool calls: flat Responses tools and structured tool_calls.
+#[test]
+fn responses_wire_returns_function_calls() {
+    std::env::set_var("LLM_OPENAI_TEST_KEY", "sk-test");
+    let events = vec![json!({
+        "type": "response.completed",
+        "response": {
+            "id": "resp_2",
+            "status": "completed",
+            "output": [{
+                "type": "function_call",
+                "id": "fc_1",
+                "call_id": "call_1",
+                "name": "noop",
+                "arguments": "{\"value\":\"x\"}"
+            }]
+        }
+    })];
+    let (base, reqs, handle) = spawn_upstream(vec![(200, sse(&events))]);
+    let body = json!({
+        "model": "gpt-6.3-astra",
+        "messages": [
+            {"role": "system", "content": "sys"},
+            {"role": "user", "content": "history"},
+            {"role": "assistant", "content": "answer"},
+            {"role": "user", "content": "current"}
+        ],
+        "tools": [{
+            "type": "function",
+            "function": {
+                "name": "noop",
+                "description": "No-op.",
+                "parameters": {"type": "object", "properties": {}}
+            }
+        }]
+    });
+    let out = invoke(request_with_wire(&base, body, "responses"));
+    assert_eq!(out["ok"], json!(true), "got: {out}");
+    assert_eq!(out["finish_reason"], json!("tool_calls"));
+    assert_eq!(out["message"]["tool_calls"][0]["id"], json!("call_1"));
+    assert_eq!(out["message"]["tool_calls"][0]["function"]["name"], json!("noop"));
+    let captured: serde_json::Value =
+        serde_json::from_str(&reqs.recv_timeout(Duration::from_secs(5)).expect("request"))
+            .expect("json");
+    assert_eq!(captured["tools"][0]["name"], json!("noop"));
+    assert!(captured["tools"][0].get("function").is_none());
+    assert_eq!(
+        captured["input"][1]["content"][0]["prompt_cache_breakpoint"]["mode"],
+        json!("explicit")
+    );
+    handle.join().ok();
+}
+
+/// The wire switch is model-gated: DeepSeek sessions stay on Chat Completions
+/// even when the global transport says responses.
+#[test]
+fn responses_wire_falls_back_to_chat_for_deepseek() {
+    std::env::set_var("LLM_OPENAI_TEST_KEY", "sk-test");
+    let (base, reqs, handle) = spawn_upstream(vec![(200, sse(&[content_chunk("chat")]))]);
+    let body = json!({
+        "model": "deepseek-flash",
+        "messages": [
+            {"role": "system", "content": "sys"},
+            {"role": "user", "content": "hi"}
+        ]
+    });
+    let out = invoke(request_with_wire(&base, body, "responses"));
+    assert_eq!(out["ok"], json!(true), "got: {out}");
+    assert_eq!(out["message"]["content"], json!("chat"));
+    let captured: serde_json::Value =
+        serde_json::from_str(&reqs.recv_timeout(Duration::from_secs(5)).expect("request"))
+            .expect("json");
+    assert!(captured.get("input").is_none());
+    assert_eq!(captured["messages"][0]["role"], json!("system"));
+    handle.join().ok();
+}
+
 /// 未知 node_id 报错而不是 panic。
 #[test]
 fn unknown_node_id_is_an_error() {

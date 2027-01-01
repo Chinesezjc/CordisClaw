@@ -7,7 +7,10 @@
 
 use cordis_runtime::agent_loop::{install_agent_loop, AgentLoop};
 
-pub mod dsml;
+/// The DSML dialect lives in the plugin SDK so providers can use the same
+/// parser to decide whether a reply already carried a tool call.
+pub use cordis_plugin_sdk::dsml;
+
 pub mod gate;
 pub mod iteration;
 pub mod spill;

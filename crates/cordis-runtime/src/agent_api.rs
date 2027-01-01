@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::agent_tools::SessionCaller;
+use crate::capability_manifest::{CapabilityMemo, CapabilityNotice};
 use crate::config::LlmApiConfig;
 use crate::core::error::RuntimeError;
 
@@ -43,6 +44,20 @@ pub trait AgentToolHost {
     /// This is what couples the report to the model: without it the check only
     /// answers when asked, and a model that never asks learns nothing.
     fn agent_self_check_digest(&self) -> Option<String> {
+        None
+    }
+
+    /// The on-demand capability manifest for one request, if anything changed.
+    ///
+    /// `previous` is the memo the session stored when it last appended a
+    /// manifest. Hosts with no registry return `None`; the real runtime reads
+    /// `RuntimeSnapshot::capabilities(false)` and diffs it. This is asked
+    /// **after** the request's history has been compacted, so a compaction that
+    /// cleared the memo produces the full list again.
+    fn agent_capability_notice(
+        &self,
+        _previous: Option<&CapabilityMemo>,
+    ) -> Option<CapabilityNotice> {
         None
     }
 
@@ -668,11 +683,24 @@ pub trait AgentBackend {
         attachments: &mut Vec<Value>,
     ) -> Result<Value, RuntimeError>;
     fn host(&self) -> &Self::Host;
+    /// The capability manifest to append to history before this request.
+    ///
+    /// Default `None`: backends that never expose a registry (plugin
+    /// iteration, test doubles) append nothing. `RuntimeShellAgentBackend`
+    /// forwards to [`AgentToolHost::agent_capability_notice`].
+    fn capability_notice(&self, _previous: Option<&CapabilityMemo>) -> Option<CapabilityNotice> {
+        None
+    }
     fn terminal_tool_reply(&self, _name: &str, _output: &Value) -> Option<String> {
         None
     }
     fn tool_scope_label(&self) -> String {
         "agent".to_string()
+    }
+    /// Stable cache key for this conversation's provider prompt cache.
+    /// Unkeyed test backends get `None`; channel backends use their session id.
+    fn prompt_cache_key(&self) -> Option<&str> {
+        None
     }
 }
 
@@ -718,4 +746,11 @@ pub struct AgentSessionSnapshot {
     /// `#[serde(default)]` keeps pre-O批 snapshots deserializable.
     #[serde(default)]
     pub soul_key: String,
+    /// What this session was last told about callable nodes.
+    ///
+    /// Persisted with the history: a restored session must not append the same
+    /// manifest again. `#[serde(default)]` makes every older snapshot parse as
+    /// "no manifest yet", which is exactly right — the next turn appends one.
+    #[serde(default)]
+    pub capability_memo: Option<CapabilityMemo>,
 }

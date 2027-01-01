@@ -1,4 +1,5 @@
 use crate::core::error::RuntimeError;
+use cordis_plugin_sdk::llm::WireApi;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -41,8 +42,8 @@ fn default_model() -> String {
     "gpt-4.1-mini".to_string()
 }
 
-fn default_temperature() -> f32 {
-    0.2
+fn default_temperature() -> Option<f32> {
+    Some(0.2)
 }
 
 fn default_max_tokens() -> u32 {
@@ -228,8 +229,9 @@ impl LlmApiConfig {
     /// sending requests at the old endpoint (and reading the old key variable)
     /// until every snapshot was edited by hand. Those fields describe *the
     /// deployment*, not the session: when a session comes back from disk, they
-    /// follow the config that booted. `model` / `temperature` / `max_tokens`
-    /// stay with the snapshot — those are the request shape the session chose.
+    /// follow the config that booted. `model` / `temperature` / `tool_protocol` /
+    /// `max_tokens` stay with the snapshot — those are the request shape the
+    /// session chose.
     pub fn adopt_transport_from(&mut self, current: &LlmApiConfig) {
         self.base_url = current.base_url.clone();
         self.api_key_env = current.api_key_env.clone();
@@ -237,6 +239,8 @@ impl LlmApiConfig {
         self.project = current.project.clone();
         self.timeout_ms = current.timeout_ms;
         self.stream_timeout_secs = current.stream_timeout_secs;
+        self.wire_api = current.wire_api;
+        self.prompt_cache_control = current.prompt_cache_control;
     }
 
     pub fn to_transport(&self) -> cordis_plugin_sdk::llm::LlmTransportConfig {
@@ -247,6 +251,9 @@ impl LlmApiConfig {
             project: self.project.clone(),
             timeout_ms: self.timeout_ms,
             stream_timeout_secs: self.stream_timeout_secs,
+            wire_api: self.wire_api,
+            prompt_cache_control: self.prompt_cache_control,
+            prompt_cache_key: None,
         }
     }
 }
@@ -325,6 +332,21 @@ impl Default for KernelConfig {
     }
 }
 
+/// How the agent loop offers tools to the model.
+///
+/// `dsml` is the original text protocol: no `tools` array, the catalogue and
+/// calls travel as `<|DSML|...>` in the message body. `native` sends the
+/// provider's schema-based tools (the DSH shape) and expects structured
+/// `tool_calls` back. Kept per session because it belongs to the request shape
+/// the session chose, not to the deployment's transport.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum ToolProtocol {
+    #[default]
+    Dsml,
+    Native,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct LlmApiConfig {
     #[serde(default = "default_provider")]
@@ -346,8 +368,24 @@ pub struct LlmApiConfig {
     pub organization: Option<String>,
     #[serde(default)]
     pub project: Option<String>,
+    /// 采样温度。`temperature: null` 表示请求体里不发送该字段，供不接受
+    /// `temperature` 的上游模型（如 GPT-6.x）使用；缺省仍是 `0.2`，旧配置
+    /// 行为不变。
     #[serde(default = "default_temperature")]
-    pub temperature: f32,
+    pub temperature: Option<f32>,
+    /// 工具协议：`dsml`（缺省，文本方言）或 `native`（请求体发原生 tools，
+    /// 模型回结构化 tool_calls）。
+    #[serde(default)]
+    pub tool_protocol: ToolProtocol,
+    /// Provider wire API：`chat`（缺省，Chat Completions）或 `responses`
+    /// （GPT-6/5.6+ 的 Responses API；provider 会按模型 gate，DeepSeek 仍走 chat）。
+    #[serde(default)]
+    pub wire_api: WireApi,
+    /// 打开 provider 的 prompt-cache breakpoint（Responses 路径的
+    /// `prompt_cache_options` / `prompt_cache_breakpoint`）。属于传输配置，
+    /// 恢复旧会话时会跟随全局。
+    #[serde(default)]
+    pub prompt_cache_control: bool,
     #[serde(default = "default_max_tokens")]
     pub max_tokens: u32,
     #[serde(default = "default_timeout_ms")]
@@ -367,6 +405,9 @@ impl Default for LlmApiConfig {
             organization: None,
             project: None,
             temperature: default_temperature(),
+            tool_protocol: ToolProtocol::default(),
+            wire_api: WireApi::default(),
+            prompt_cache_control: false,
             max_tokens: default_max_tokens(),
             timeout_ms: default_timeout_ms(),
             stream_timeout_secs: default_stream_timeout_secs(),
@@ -536,6 +577,80 @@ mod llm_profile_tests {
         assert_eq!(def.api.provider, "deepseek");
         assert_eq!(def.api.model, "deepseek-chat");
         assert!(def.fallback.is_none());
+    }
+
+    /// 缺省温度保持旧行为；显式 `null` 表示上游不支持该参数，必须保留到
+    /// 快照里（序列化成 null），不能在恢复时又落回缺省 0.2。
+    #[test]
+    fn temperature_defaults_to_0_2_and_null_means_omit() {
+        let missing: serde_yaml::Value = serde_yaml::from_str("model: deepseek-chat\n").unwrap();
+        let reg = LlmProfileRegistry::from_yaml_value(missing).unwrap();
+        assert_eq!(reg.default_profile().api.temperature, Some(0.2));
+
+        let null: serde_yaml::Value =
+            serde_yaml::from_str("model: gpt-6.3-astra\ntemperature: null\n").unwrap();
+        let reg = LlmProfileRegistry::from_yaml_value(null).unwrap();
+        let api = &reg.default_profile().api;
+        assert_eq!(api.temperature, None);
+        let snapshotted = serde_json::to_value(api).unwrap();
+        assert!(snapshotted["temperature"].is_null());
+        let restored: LlmApiConfig = serde_json::from_value(snapshotted).unwrap();
+        assert_eq!(restored.temperature, None);
+    }
+
+    /// 工具协议属于会话请求形状：缺省 DSML，显式 native 随快照往返。
+    #[test]
+    fn tool_protocol_defaults_to_dsml_and_parses_native() {
+        let missing: serde_yaml::Value = serde_yaml::from_str("model: gpt-6.3-astra\n").unwrap();
+        let reg = LlmProfileRegistry::from_yaml_value(missing).unwrap();
+        assert_eq!(reg.default_profile().api.tool_protocol, ToolProtocol::Dsml);
+
+        let native: serde_yaml::Value = serde_yaml::from_str("tool_protocol: native\n").unwrap();
+        let reg = LlmProfileRegistry::from_yaml_value(native).unwrap();
+        let api = &reg.default_profile().api;
+        assert_eq!(api.tool_protocol, ToolProtocol::Native);
+        let snapshotted = serde_json::to_value(api).unwrap();
+        assert_eq!(snapshotted["tool_protocol"], serde_json::json!("native"));
+        let restored: LlmApiConfig = serde_json::from_value(snapshotted).unwrap();
+        assert_eq!(restored.tool_protocol, ToolProtocol::Native);
+
+        let unknown: serde_yaml::Value =
+            serde_yaml::from_str("tool_protocol: carrier-pigeon\n").unwrap();
+        assert!(LlmProfileRegistry::from_yaml_value(unknown).is_err());
+    }
+
+    #[test]
+    fn wire_api_defaults_to_chat_and_parses_responses() {
+        let missing: serde_yaml::Value = serde_yaml::from_str("model: deepseek-chat\n").unwrap();
+        let reg = LlmProfileRegistry::from_yaml_value(missing).unwrap();
+        assert_eq!(reg.default_profile().api.wire_api, WireApi::Chat);
+
+        let responses: serde_yaml::Value =
+            serde_yaml::from_str("wire_api: responses\n").unwrap();
+        let reg = LlmProfileRegistry::from_yaml_value(responses).unwrap();
+        let api = &reg.default_profile().api;
+        assert_eq!(api.wire_api, WireApi::Responses);
+        let snapshotted = serde_json::to_value(api).unwrap();
+        assert_eq!(snapshotted["wire_api"], serde_json::json!("responses"));
+        let restored: LlmApiConfig = serde_json::from_value(snapshotted).unwrap();
+        assert_eq!(restored.wire_api, WireApi::Responses);
+    }
+
+    #[test]
+    fn prompt_cache_control_defaults_off_but_roundtrips() {
+        let missing: serde_yaml::Value = serde_yaml::from_str("model: deepseek-chat\n").unwrap();
+        let reg = LlmProfileRegistry::from_yaml_value(missing).unwrap();
+        assert!(!reg.default_profile().api.prompt_cache_control);
+
+        let enabled: serde_yaml::Value =
+            serde_yaml::from_str("prompt_cache_control: true\n").unwrap();
+        let reg = LlmProfileRegistry::from_yaml_value(enabled).unwrap();
+        let api = &reg.default_profile().api;
+        assert!(api.prompt_cache_control);
+        let snapshotted = serde_json::to_value(api).unwrap();
+        assert_eq!(snapshotted["prompt_cache_control"], serde_json::json!(true));
+        let restored: LlmApiConfig = serde_json::from_value(snapshotted).unwrap();
+        assert!(restored.prompt_cache_control);
     }
 
     #[test]
@@ -708,7 +823,10 @@ mod load_tests {
             base_url: "https://api.deepseek.com/beta".to_string(),
             api_key_env: "DEEPSEEK_API_KEY".to_string(),
             model: "deepseek-flash".to_string(),
-            temperature: 0.2,
+            temperature: Some(0.2),
+            tool_protocol: ToolProtocol::Dsml,
+            wire_api: WireApi::Chat,
+            prompt_cache_control: false,
             max_tokens: 384_000,
             timeout_ms: 1_200_000,
             stream_timeout_secs: 60,
@@ -721,7 +839,10 @@ mod load_tests {
             base_url: "http://127.0.0.1:8792/v1".to_string(),
             api_key_env: "DEEPSEEK_GATEWAY_TOKEN".to_string(),
             model: "other-model".to_string(),
-            temperature: 0.9,
+            temperature: Some(0.9),
+            tool_protocol: ToolProtocol::Native,
+            wire_api: WireApi::Responses,
+            prompt_cache_control: true,
             max_tokens: 1024,
             timeout_ms: 30_000,
             stream_timeout_secs: 5,
@@ -736,9 +857,14 @@ mod load_tests {
         assert_eq!(snapshot.project.as_deref(), Some("proj"));
         assert_eq!(snapshot.timeout_ms, 30_000);
         assert_eq!(snapshot.stream_timeout_secs, 5);
+        // Wire API and cache breakpoint belong to the provider transport, not
+        // the request shape, so a restored session adopts them with the endpoint.
+        assert_eq!(snapshot.wire_api, WireApi::Responses);
+        assert!(snapshot.prompt_cache_control);
         // The session keeps what it chose for the request itself.
         assert_eq!(snapshot.model, "deepseek-flash");
-        assert_eq!(snapshot.temperature, 0.2);
+        assert_eq!(snapshot.temperature, Some(0.2));
+        assert_eq!(snapshot.tool_protocol, ToolProtocol::Dsml);
         assert_eq!(snapshot.max_tokens, 384_000);
     }
 

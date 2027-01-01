@@ -204,3 +204,36 @@ fn foreign_hosts_are_refused_before_any_download() {
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// QQ 小程序卡片的封面挂在腾讯自家 UGC 图床 `pic.ugcimg.cn` / `qq.ugcimg.cn`
+/// 上：这两个 host 必须过域名闸门，而只是"长得像"的域名
+/// （`evil-ugcimg.cn` / `ugcimg.cn.evil.com`）仍然被拒为 `outside`，报错文案还要
+/// 点明白名单里有 `*.ugcimg.cn`，模型才知道该找什么样的链接。
+///
+/// 直接走域名闸门（`__test_image_url_check`），不走 `fetch`：放行的 host 会真的
+/// 去下载，单测不该连真实图床。
+#[test]
+fn ugcimg_card_covers_pass_the_host_gate_and_lookalikes_do_not() {
+    for url in [
+        "https://pic.ugcimg.cn/cover/a.png",
+        "https://qq.ugcimg.cn/cover/a.png",
+        "https://PIC.UGCIMG.CN/cover/a.png",
+    ] {
+        qq::__test_image_url_check(url)
+            .unwrap_or_else(|error| panic!("{url} must pass the host gate: {error}"));
+    }
+
+    for host in ["evil-ugcimg.cn", "ugcimg.cn.evil.com", "notugcimg.cn"] {
+        let url = format!("https://{host}/cover/a.png");
+        let error = qq::__test_image_url_check(&url).expect_err("a look-alike host must be refused");
+        assert!(error.starts_with("outside:"), "{error}");
+        assert!(
+            error.contains(host),
+            "the refusal must name the host: {error}"
+        );
+        assert!(
+            error.contains("*.ugcimg.cn"),
+            "the refusal must list the UGC image host: {error}"
+        );
+    }
+}

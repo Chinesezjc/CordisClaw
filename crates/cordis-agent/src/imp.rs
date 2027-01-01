@@ -1,7 +1,8 @@
 use chrono::Local;
 use cordis_runtime::agent_api::{AgentSessionSnapshot, LlmProvider};
 use cordis_runtime::agent_tools::*;
-use cordis_runtime::config::LlmApiConfig;
+use cordis_runtime::capability_manifest::{CapabilityMemo, CapabilityNotice};
+use cordis_runtime::config::{LlmApiConfig, ToolProtocol};
 use cordis_runtime::core::error::RuntimeError;
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeSet, VecDeque};
@@ -207,6 +208,10 @@ pub struct AgentSession {
     caller_is_admin: bool,
     /// Channel-provided: this speaker may approve a staged iteration.
     can_approve_iteration: bool,
+    /// What this session last told the model it could call, or `None` when no
+    /// manifest has been appended yet. Compaction clears it; see
+    /// [`Self::install_memory`] and [`Self::apply_capability_notice`].
+    capability_memo: Option<CapabilityMemo>,
 }
 
 /// 一次 `respond` 的全部临时状态。回合开始创建，结束即丢弃。
@@ -235,6 +240,11 @@ struct Turn {
     images_stripped: bool,
     /// `view_image` 取回、待附加到下一次请求的图片（`image_url` content part）。
     attached: Vec<Value>,
+    /// `history.len()` once this turn's request was prepared (after compaction
+    /// and after the capability notice landed). `remember_if_unrecorded` uses
+    /// it to ask "did this turn record an exchange?" without mistaking the
+    /// injected manifest for one.
+    history_len_at_request: usize,
 }
 
 impl Default for Turn {
@@ -248,6 +258,7 @@ impl Default for Turn {
             reasoning: Vec::new(),
             images_stripped: false,
             attached: Vec::new(),
+            history_len_at_request: 0,
         }
     }
 }
@@ -540,6 +551,7 @@ impl AgentSession {
             is_group: false,
             caller_is_admin: false,
             can_approve_iteration: false,
+            capability_memo: None,
         })
     }
 
@@ -577,6 +589,8 @@ impl AgentSession {
         self.history.clear();
         self.transcript.clear();
         self.completed_turns = 0;
+        // The manifest went with the history it was appended to.
+        self.capability_memo = None;
     }
 
     /// Swap the LLM config (profile fallback switching). history/transcript
@@ -704,7 +718,6 @@ impl AgentSession {
         sink: Option<std::sync::Arc<dyn cordis_runtime::llm_sink::TokenSink>>,
     ) -> (Result<AgentReply, RuntimeError>, Turn) {
         let transcript_len_before = self.transcript.len();
-        let history_len_before = self.history.len();
         // 回合开始：本轮的每个计数都在这里归零。上一轮留下的东西不可能被
         // 这一轮读到——它们已经随上一轮的 `Turn` 一起丢弃了。
         let mut turn = Turn::default();
@@ -717,7 +730,7 @@ impl AgentSession {
             &result,
             user_input,
             images,
-            history_len_before,
+            turn.history_len_at_request,
             &turn,
             backend.host(),
         );
@@ -803,6 +816,13 @@ impl AgentSession {
         // 会话下一条请求仍会被网关按条数拒掉。放在压缩之后，压缩省下的就不用
         // 再裁。
         self.trim_history();
+        // 能力清单在**压缩之后**读取：`install_memory` 已清空 memo，所以刚被
+        // 压缩的会话这一轮就会重新拿到全量清单；没压缩时同一指纹不追加。
+        let capability_notice = backend.capability_notice(self.capability_memo.as_ref());
+        self.apply_capability_notice(capability_notice);
+        // 请求准备好的历史水位。清单是在 `history_len_before` 之后追加的，
+        // 若沿用它判断"这一轮有没有记录交换"，清单会被误当成已记录。
+        turn.history_len_at_request = self.history.len();
 
         // 图片除 token 估算外还有一条独立的**字节**约束：保守的 token 折算
         // 不等于网关的请求体长度上限，所以仍按精确 base64 字节把历史里最老的
@@ -838,20 +858,22 @@ impl AgentSession {
         if self.require_end_tool {
             tool_specs.push(end_turn_tool_spec());
         }
+        let native_tools = self.config.tool_protocol == ToolProtocol::Native;
         let mut messages = Vec::with_capacity(self.history.len() + 4);
         messages.push(json!({
             "role": "system",
             "content": backend.system_prompt(),
         }));
-        // Tools are not sent as a `tools` array any more: the model calls them
-        // by writing DSML into its message. That keeps the provider out of its
-        // native tool-call path (which is what degenerates into whitespace when
-        // `response_format: json_object` is in play) and matches how this model
-        // already serialises calls on its own.
-        messages.push(json!({
-            "role": "system",
-            "content": dsml_protocol_prompt(&tool_specs, self.require_end_tool),
-        }));
+        // DSML mode: tools are not sent as a `tools` array; the model calls
+        // them by writing DSML into its message, matching how this model
+        // already serialises calls. Native mode (below) sends the schema-based
+        // tools instead, like DSH; the prompt stays protocol-neutral.
+        if !native_tools {
+            messages.push(json!({
+                "role": "system",
+                "content": dsml_protocol_prompt(&tool_specs, self.require_end_tool),
+            }));
+        }
         // A client-injected failure notice is not conversation: once it sits in
         // history the model echoes it back verbatim.
         messages.extend(
@@ -953,10 +975,9 @@ impl AgentSession {
                 );
             }
 
-            let request_body = json!({
+            let mut request_body = json!({
                 "model": self.config.model,
                 "messages": messages,
-                "temperature": self.config.temperature,
                 "max_tokens": self.config.max_tokens,
                 // No `tools`, `tool_choice` or `response_format`: tool calls
                 // travel as DSML text (see `dsml_protocol_prompt`), so the
@@ -964,13 +985,19 @@ impl AgentSession {
                 // json_object` forbids tool calls outright, which is what made
                 // the model answer with whitespace and stop.
             });
+            apply_temperature(&mut request_body, self.config.temperature);
+            if native_tools {
+                request_body["tools"] = json!(tool_specs_to_request_payload(&tool_specs));
+            }
             dump_request(
                 env::var("CORDIS_LLM_DUMP").ok().as_deref(),
                 std::path::Path::new("data/llm-debug"),
                 &request_body,
             );
+            let mut transport = self.config.to_transport();
+            transport.prompt_cache_key = backend.prompt_cache_key().map(str::to_string);
             let parts =
-                match provider.complete(request_body, sink.clone(), self.config.to_transport()) {
+                match provider.complete(request_body, sink.clone(), transport) {
                     Ok(parts) => parts,
                     // A single unsupported image poisons the whole history: every
                     // later request replays it and gets the same 400. Drop the image
@@ -1765,6 +1792,29 @@ impl AgentSession {
         self.history.get(index)
     }
 
+    /// Append the manifest the host prepared for this request, if it has one.
+    ///
+    /// Called after [`Self::compact_history`] and before the request's messages
+    /// are assembled. The memo lives on the session, so a retried turn (the
+    /// provider failed after the notice landed, a canary replays the same turn)
+    /// sees the same fingerprint and appends nothing. `text: None` still stores
+    /// the new memo: the fingerprint moved but the callable set did not.
+    fn apply_capability_notice(&mut self, notice: Option<CapabilityNotice>) -> bool {
+        let Some(notice) = notice else {
+            return false;
+        };
+        self.capability_memo = Some(notice.memo);
+        let Some(text) = notice.text else {
+            return false;
+        };
+        let message = json!({ "role": "user", "content": text });
+        self.estimated_tokens = self
+            .estimated_tokens
+            .saturating_add(estimate_message_tokens(&message));
+        self.history.push(message);
+        true
+    }
+
     /// 压缩历史：一次真摘要、永不清空。
     ///
     /// 触发条件有两条，任一满足即可：`estimated_tokens > COMPACT_AT_TOKENS`，
@@ -1855,6 +1905,10 @@ impl AgentSession {
         next.extend(self.history.drain(keep_from..));
         self.history = next;
         self.recount_tokens();
+        // The manifest may have been part of the summarised prefix, and even
+        // when it survived the history is no longer the one it was appended to.
+        // Forget the fingerprint so the next request appends the full list.
+        self.capability_memo = None;
         self.history.len()
     }
 
@@ -1872,15 +1926,15 @@ impl AgentSession {
         provider: &dyn LlmProvider,
         transcript: &str,
     ) -> Result<String, RuntimeError> {
-        let body = json!({
+        let mut body = json!({
             "model": self.config.model,
             "messages": [
                 { "role": "system", "content": SUMMARY_SYSTEM_PROMPT },
                 { "role": "user", "content": transcript },
             ],
-            "temperature": 0.2,
             "max_tokens": 2000,
         });
+        apply_temperature(&mut body, self.config.temperature);
         let parts = provider.complete(body, None, self.config.to_transport())?;
         Ok(parts.message.content.unwrap_or_default().trim().to_string())
     }
@@ -2049,6 +2103,7 @@ impl AgentSession {
             estimated_tokens,
             require_end_tool: self.require_end_tool,
             soul_key: self.soul_key.clone(),
+            capability_memo: self.capability_memo.clone(),
         }
     }
 
@@ -2080,6 +2135,7 @@ impl AgentSession {
             estimated_tokens: snapshot.estimated_tokens,
             require_end_tool: snapshot.require_end_tool,
             soul_key: snapshot.soul_key,
+            capability_memo: snapshot.capability_memo,
             // P4: caller flags are per-batch facts, not session state — a
             // recovered session starts unpinned and is rebound by the next
             // inbox batch before any tool can run.
@@ -2213,6 +2269,37 @@ fn is_outage_notice_text(message: &Value) -> bool {
     content.starts_with("我这边刚才调用模型失败") && content.chars().count() <= 120
 }
 
+/// OpenAI-style function tools for the native protocol.
+///
+/// `AgentToolSpec.parameters` is already a JSON Schema; the DSML catalogue only
+/// shows its property names. Native mode sends the whole schema.
+fn tool_specs_to_request_payload(specs: &[AgentToolSpec]) -> Vec<Value> {
+    specs
+        .iter()
+        .map(|tool| {
+            json!({
+                "type": "function",
+                "function": {
+                    "name": tool.name,
+                    "description": tool.description,
+                    "parameters": tool.parameters,
+                },
+            })
+        })
+        .collect()
+}
+
+/// Add the sampling temperature only when the config asks for one.
+///
+/// GPT-6.x rejects the parameter outright ("Unsupported parameter:
+/// 'temperature'"), so `temperature: null` must leave the key out of the JSON
+/// body rather than serialize a null the provider would still reject.
+fn apply_temperature(body: &mut Value, temperature: Option<f32>) {
+    if let Some(temperature) = temperature {
+        body["temperature"] = json!(temperature);
+    }
+}
+
 fn llm_message_to_request(message: &cordis_plugin_sdk::llm::LlmMessage) -> Value {
     let mut out = Map::new();
     out.insert("role".to_string(), Value::String("assistant".to_string()));
@@ -2274,6 +2361,10 @@ impl<'a, H: AgentToolHost + ?Sized> AgentBackend for RuntimeShellAgentBackend<'a
     type Host = H;
     fn host(&self) -> &H {
         self.host
+    }
+    /// The manifest comes from the host (the loop cannot see the registry).
+    fn capability_notice(&self, previous: Option<&CapabilityMemo>) -> Option<CapabilityNotice> {
+        self.host.agent_capability_notice(previous)
     }
     /// Four-part prompt — base, persona overlay, conduct contract, plugin
     /// hints. The persona overlay only shapes tone (its disclaimer says so
@@ -2515,6 +2606,10 @@ impl<'a, H: AgentToolHost + ?Sized> AgentBackend for RuntimeShellAgentBackend<'a
 
     fn tool_scope_label(&self) -> String {
         "runtime_shell".to_string()
+    }
+
+    fn prompt_cache_key(&self) -> Option<&str> {
+        Some(self.session_id)
     }
 }
 
@@ -3657,7 +3752,14 @@ search shows Y, so the answer is Y).
 could not find it instead of asserting there is no such meaning. Never claim you \
 searched, checked or looked something up unless a search tool actually ran and \
 returned in this conversation; weigh results against what you already know and \
-against the community this conversation belongs to.
+against the community this conversation belongs to. Order of operations, for any \
+question about the world — whether a tool returned something, whether someone \
+said something, whether you already did something: answer it only from a call you \
+can point at in this conversation, and if you cannot point at one, make the call \
+first. One lookup is cheaper than a retraction, and retracting something you never \
+checked is indistinguishable from the original mistake. Reading your own earlier \
+message is not a call: that message is the claim under examination, not the \
+evidence for it.
 10. Do not join conversations that are not addressed to you, and do not explain \
 memes, acronyms or in-jokes for a group unless someone asks you directly.
 11. If someone repeats the same request (identical wording, or only punctuation \
@@ -3781,10 +3883,10 @@ Do not invent runtime state or claim a command succeeded unless a tool confirmed
 When the same mistake keeps happening, call get_self_check: it ranks your own\n\
 repeated failures from past turns and shows an example of each.\n\
 \n\
-CRITICAL: a turn ends only when you call the suspend tool. Write the DSML block\n\
-below; there is no JSON form and no native function calling.\n\
-To send a reply, call the qq_send node through invoke_plugin (see the tool protocol\n\
-message) instead of outputting text.\n\
+CRITICAL: a turn ends only when you call the suspend tool. Use the tool interface\n\
+available in this request.\n\
+To send a reply, call the qq_send node through invoke_plugin (see the available\n\
+tools) instead of outputting text.\n\
 Never output plain text — it will be dropped. All communication goes through tools.\n\
 \n\
 CRITICAL — YOUR TOOLS (only these exist; all others will fail immediately):\n\
@@ -3906,6 +4008,8 @@ mod tests {
         stream_as: Vec<(bool, String)>,
         /// 记录收到的请求体，供断言。
         seen_bodies: std::sync::Mutex<Vec<Value>>,
+        /// 记录收到的传输参数，供断言（wire/cache/session key）。
+        seen_transports: std::sync::Mutex<Vec<cordis_plugin_sdk::llm::LlmTransportConfig>>,
     }
 
     impl FakeLlmProvider {
@@ -3914,6 +4018,7 @@ mod tests {
                 replies: std::sync::Mutex::new(replies.into()),
                 stream_as: Vec::new(),
                 seen_bodies: std::sync::Mutex::new(Vec::new()),
+                seen_transports: std::sync::Mutex::new(Vec::new()),
             }
         }
 
@@ -3933,9 +4038,13 @@ mod tests {
             &self,
             body: Value,
             sink: Option<std::sync::Arc<dyn cordis_runtime::llm_sink::TokenSink>>,
-            _transport: cordis_plugin_sdk::llm::LlmTransportConfig,
+            transport: cordis_plugin_sdk::llm::LlmTransportConfig,
         ) -> Result<LlmCompletionParts, RuntimeError> {
             self.seen_bodies.lock().expect("seen_bodies").push(body);
+            self.seen_transports
+                .lock()
+                .expect("seen_transports")
+                .push(transport);
             if let Some(sink) = sink.as_ref() {
                 for (is_reasoning, text) in &self.stream_as {
                     if *is_reasoning {
@@ -5084,6 +5193,150 @@ mod tests {
         assert!(
             bodies[1].to_string().contains("snapshot-demo"),
             "second turn must carry the tool result back"
+        );
+        assert!(
+            bodies[0].get("temperature").is_some(),
+            "default config still sends a temperature"
+        );
+    }
+
+    /// GPT-6.x 不接受 temperature；配置为 null 时请求体里不能有这个键，
+    /// 摘要请求也必须照做（不能退回旧的硬编码 0.2）。
+    #[test]
+    fn gpt_model_config_omits_temperature_from_agent_and_summary_requests() {
+        let provider = FakeLlmProvider::new(vec![assistant_reply("记忆"), assistant_reply("ok")]);
+        let mut session = ShellAgentSession::new(LlmApiConfig {
+            model: "gpt-6.3-astra".to_string(),
+            temperature: None,
+            ..LlmApiConfig::default()
+        })
+        .expect("build session");
+
+        assert_eq!(
+            session
+                .inner
+                .request_summary(&provider, "old transcript")
+                .expect("summary"),
+            "记忆"
+        );
+        session
+            .respond_via(&EMPTY_FAKE_HOST, "gpt-session", "hi", &provider)
+            .expect("agent reply");
+
+        let bodies = provider.seen_bodies.lock().expect("bodies");
+        assert_eq!(bodies.len(), 2);
+        assert!(bodies[0].get("temperature").is_none());
+        assert!(bodies[1].get("temperature").is_none());
+        assert_eq!(bodies[0]["model"], json!("gpt-6.3-astra"));
+        assert_eq!(bodies[1]["model"], json!("gpt-6.3-astra"));
+    }
+
+    /// 自定义温度仍必须原样进入摘要请求，不能是过去写死的 0.2。
+    #[test]
+    fn summary_request_uses_the_session_temperature() {
+        let provider = FakeLlmProvider::new(vec![assistant_reply("记忆")]);
+        let session = ShellAgentSession::new(LlmApiConfig {
+            temperature: Some(0.5),
+            ..LlmApiConfig::default()
+        })
+        .expect("build session");
+        assert_eq!(
+            session
+                .inner
+                .request_summary(&provider, "old transcript")
+                .expect("summary"),
+            "记忆"
+        );
+        let bodies = provider.seen_bodies.lock().expect("bodies");
+        assert_eq!(bodies.len(), 1);
+        assert_eq!(bodies[0]["temperature"], json!(0.5));
+    }
+
+    /// Native mode is the DSH shape: schema tools in the request body, no
+    /// DSML catalogue, and a structured `suspend` call ends the turn.
+    #[test]
+    fn native_protocol_sends_tools_and_skips_the_dsml_prompt() {
+        let provider = FakeLlmProvider::new(vec![cordis_plugin_sdk::llm::LlmMessage {
+            tool_calls: vec![cordis_plugin_sdk::llm::LlmToolCall {
+                id: "end".to_string(),
+                call_type: "function".to_string(),
+                function: cordis_plugin_sdk::llm::LlmToolFunction {
+                    name: AGENT_TOOL_END_TURN.to_string(),
+                    arguments: "{}".to_string(),
+                },
+            }],
+            ..Default::default()
+        }]);
+        let mut session = ShellAgentSession::new(LlmApiConfig {
+            tool_protocol: ToolProtocol::Native,
+            ..LlmApiConfig::default()
+        })
+        .expect("build session");
+        session.set_require_end_tool(true);
+        let reply = session
+            .respond_via(&EMPTY_FAKE_HOST, "native-session", "hi", &provider)
+            .expect("turn");
+        assert!(reply.tool_events.is_empty(), "the marker is not executed");
+
+        let bodies = provider.seen_bodies.lock().expect("bodies");
+        assert_eq!(bodies.len(), 1);
+        let body = &bodies[0];
+        let tools = body["tools"].as_array().expect("native tool array");
+        let names: Vec<&str> = tools
+            .iter()
+            .filter_map(|tool| tool["function"]["name"].as_str())
+            .collect();
+        assert!(
+            names.contains(&AGENT_TOOL_END_TURN),
+            "missing suspend: {names:?}"
+        );
+        assert!(
+            names.contains(&AGENT_TOOL_GET_RUNTIME_STATUS),
+            "missing backend tools: {names:?}"
+        );
+        assert!(
+            tools
+                .iter()
+                .all(|tool| tool["function"]["parameters"].is_object()),
+            "every native tool must carry its JSON schema"
+        );
+        let messages = body["messages"].to_string();
+        assert!(
+            !messages.contains("TOOL PROTOCOL"),
+            "native mode must not also send the DSML catalogue"
+        );
+        assert!(
+            !messages.contains("DSML"),
+            "native mode must not mention the DSML dialect in the prompt"
+        );
+    }
+
+    /// The provider owns wire format and cache metadata. The agent must hand it
+    /// the selected wire API, the cache flag, and the stable session key.
+    #[test]
+    fn provider_call_carries_wire_api_cache_flag_and_session_key() {
+        let provider = FakeLlmProvider::new(vec![assistant_reply("ok")]);
+        let mut session = ShellAgentSession::new(LlmApiConfig {
+            wire_api: cordis_plugin_sdk::llm::WireApi::Responses,
+            prompt_cache_control: true,
+            ..LlmApiConfig::default()
+        })
+        .expect("build session");
+
+        session
+            .respond_via(&EMPTY_FAKE_HOST, "qq:group:1", "hi", &provider)
+            .expect("turn");
+
+        let transports = provider.seen_transports.lock().expect("transports");
+        assert_eq!(transports.len(), 1);
+        assert_eq!(
+            transports[0].wire_api,
+            cordis_plugin_sdk::llm::WireApi::Responses
+        );
+        assert!(transports[0].prompt_cache_control);
+        assert_eq!(
+            transports[0].prompt_cache_key.as_deref(),
+            Some("qq:group:1")
         );
     }
 
@@ -8626,5 +8879,354 @@ mod tests {
         let call = serialized_call_to_tool_call_at(&no_inner, 1, &tools).expect("wrapped");
         assert_eq!(call.function.name, AGENT_TOOL_INVOKE_PLUGIN);
         assert_eq!(call.id, format!("dsml-1-{AGENT_TOOL_INVOKE_PLUGIN}"));
+    }
+
+    // ─────────────── on-demand capability manifest ───────────────────
+
+    use cordis_runtime::capability_manifest::{capability_notice_kind, CapabilityNoticeKind};
+    use cordis_runtime::host::{
+        Capabilities, CapabilityCounts, CapabilityNode, PluginCapabilities,
+    };
+
+    fn capability_node(id: &str, accessible: bool) -> CapabilityNode {
+        CapabilityNode {
+            id: id.to_string(),
+            agent_accessible: accessible,
+            summary: format!("summary for {id}"),
+        }
+    }
+
+    fn capability_plugin(path: &str, nodes: Vec<CapabilityNode>) -> PluginCapabilities {
+        let agent_accessible_node_count =
+            nodes.iter().filter(|node| node.agent_accessible).count();
+        PluginCapabilities {
+            path: path.to_string(),
+            loaded: true,
+            pinned: false,
+            node_count: nodes.len(),
+            agent_accessible_node_count,
+            nodes,
+        }
+    }
+
+    /// A registry with one callable `vision`, one callable `filesystem` node
+    /// set, and a private `fs_write` that must never be listed.
+    fn manifest_capabilities() -> Capabilities {
+        Capabilities {
+            plugins: vec![
+                capability_plugin(
+                    "filesystem",
+                    vec![
+                        capability_node("fs_read", true),
+                        capability_node("fs_write", false),
+                        capability_node("fs_list", true),
+                        capability_node("fs_search", true),
+                    ],
+                ),
+                capability_plugin(
+                    "vision",
+                    vec![
+                        capability_node("ocr_image", true),
+                        capability_node("video_frames", true),
+                        capability_node("shrink_image", true),
+                    ],
+                ),
+            ],
+            counts: CapabilityCounts {
+                plugins: 2,
+                nodes: 7,
+                agent_accessible_nodes: 6,
+            },
+        }
+    }
+
+    /// The host seam for manifest tests: holds the registry's capability set
+    /// and computes the notice with the same pure function `RuntimeHost` uses.
+    struct CapabilityTestBackend {
+        capabilities: Mutex<Capabilities>,
+    }
+
+    impl CapabilityTestBackend {
+        fn new(capabilities: Capabilities) -> Self {
+            Self {
+                capabilities: Mutex::new(capabilities),
+            }
+        }
+
+        fn replace(&self, capabilities: Capabilities) {
+            *self.capabilities.lock().expect("capabilities") = capabilities;
+        }
+    }
+
+    impl AgentBackend for CapabilityTestBackend {
+        type Host = FakeHost;
+        fn host(&self) -> &FakeHost {
+            &EMPTY_FAKE_HOST
+        }
+        fn system_prompt(&self) -> String {
+            "capability test backend".to_string()
+        }
+        fn tool_specs(&self) -> Vec<AgentToolSpec> {
+            Vec::new()
+        }
+        fn execute_tool(
+            &mut self,
+            name: &str,
+            _arguments: Value,
+            _attachments: &mut Vec<Value>,
+        ) -> Result<Value, RuntimeError> {
+            Err(RuntimeError::InvalidArgument {
+                message: format!("unexpected tool call: {name}"),
+            })
+        }
+        fn capability_notice(&self, previous: Option<&CapabilityMemo>) -> Option<CapabilityNotice> {
+            let capabilities = self.capabilities.lock().expect("capabilities");
+            cordis_runtime::capability_manifest::prepare_capability_notice(
+                &capabilities,
+                previous,
+            )
+        }
+    }
+
+    fn capability_notices(session: &AgentSession) -> Vec<&Value> {
+        session
+            .history
+            .iter()
+            .filter(|message| capability_notice_kind(message).is_some())
+            .collect()
+    }
+
+    fn manifest_session() -> (AgentSession, CapabilityTestBackend) {
+        (
+            AgentSession::new(test_config(), "runtime_shell").expect("build session"),
+            CapabilityTestBackend::new(manifest_capabilities()),
+        )
+    }
+
+    #[test]
+    fn the_manifest_test_backend_rejects_an_unexpected_tool_call() {
+        let (_session, mut backend) = manifest_session();
+        let err = backend
+            .execute_tool("not_a_tool", json!({}), &mut Vec::new())
+            .expect_err("the test backend has no tools");
+        assert_eq!(err.to_string(), "invalid argument: unexpected tool call: not_a_tool");
+    }
+
+    #[test]
+    fn the_first_request_appends_the_full_callable_list_once() {
+        let (mut session, mut backend) = manifest_session();
+        let provider = FakeLlmProvider::new(vec![assistant_reply("first")]);
+        session
+            .respond_with_provider(&mut backend, "hello", &provider, None)
+            .expect("first turn");
+
+        let notices = capability_notices(&session);
+        assert_eq!(notices.len(), 1, "exactly one manifest is appended");
+        let text = notices[0]["content"].as_str().expect("manifest text");
+        assert_eq!(
+            capability_notice_kind(notices[0]),
+            Some(CapabilityNoticeKind::Full)
+        );
+        assert!(text.contains("vision: ocr_image, video_frames, shrink_image"));
+        assert!(text.contains("filesystem: fs_read, fs_list, fs_search"));
+        // `fs_write` is declared but not callable: it must not be listed.
+        assert!(!text.contains("fs_write"), "{text}");
+        // Descriptions stay out of the request.
+        assert!(!text.contains("summary for"));
+
+        // The manifest is visible to the model, ahead of the live input.
+        let bodies = provider.seen_bodies.lock().expect("bodies");
+        let request = bodies[0]["messages"].to_string();
+        assert!(request.contains("vision: ocr_image, video_frames, shrink_image"));
+    }
+
+    #[test]
+    fn a_second_request_with_the_same_registry_appends_nothing() {
+        let (mut session, mut backend) = manifest_session();
+        let first = FakeLlmProvider::new(vec![assistant_reply("first")]);
+        session
+            .respond_with_provider(&mut backend, "hello", &first, None)
+            .expect("first turn");
+        let len_before = session.history_len();
+        assert_eq!(capability_notices(&session).len(), 1);
+
+        let second = FakeLlmProvider::new(vec![assistant_reply("second")]);
+        session
+            .respond_with_provider(&mut backend, "again", &second, None)
+            .expect("second turn");
+
+        assert_eq!(
+            capability_notices(&session).len(),
+            1,
+            "an unchanged registry appends no manifest"
+        );
+        assert_eq!(
+            session.history_len(),
+            len_before + 2,
+            "only the turn's user/assistant pair was recorded"
+        );
+    }
+
+    #[test]
+    fn a_registry_change_appends_only_the_delta() {
+        let (mut session, mut backend) = manifest_session();
+        let first = FakeLlmProvider::new(vec![assistant_reply("first")]);
+        session
+            .respond_with_provider(&mut backend, "hello", &first, None)
+            .expect("first turn");
+
+        let mut changed = manifest_capabilities();
+        for plugin in &mut changed.plugins {
+            if plugin.path == "filesystem" {
+                plugin.nodes.retain(|node| node.id != "fs_search");
+                plugin.nodes.push(capability_node("fs_stat", true));
+            }
+        }
+        backend.replace(changed);
+        let second = FakeLlmProvider::new(vec![assistant_reply("second")]);
+        session
+            .respond_with_provider(&mut backend, "again", &second, None)
+            .expect("second turn");
+
+        let notices = capability_notices(&session);
+        assert_eq!(notices.len(), 2);
+        let delta = notices[1];
+        assert_eq!(
+            capability_notice_kind(delta),
+            Some(CapabilityNoticeKind::Changed)
+        );
+        let text = delta["content"].as_str().expect("delta text");
+        assert_eq!(
+            text,
+            "[capabilities changed] added: filesystem::fs_stat\n\
+             removed: filesystem::fs_search"
+        );
+        // Unchanged nodes are not repeated in the delta.
+        assert!(!text.contains("fs_read"));
+        assert!(!text.contains("ocr_image"));
+    }
+
+    #[test]
+    fn a_changed_fingerprint_with_the_same_set_appends_nothing() {
+        let (mut session, mut backend) = manifest_session();
+        let first = FakeLlmProvider::new(vec![assistant_reply("first")]);
+        session
+            .respond_with_provider(&mut backend, "hello", &first, None)
+            .expect("first turn");
+        let len_before = session.history_len();
+        assert_eq!(capability_notices(&session).len(), 1);
+
+        // Same callable set, stale hash: the host recomputes a notice with no
+        // text, so the session only refreshes its memo.
+        let mut stale = session.capability_memo.clone().expect("memo");
+        stale.fingerprint = "stale".to_string();
+        session.capability_memo = Some(stale);
+        let second = FakeLlmProvider::new(vec![assistant_reply("second")]);
+        session
+            .respond_with_provider(&mut backend, "again", &second, None)
+            .expect("second turn");
+
+        assert_eq!(capability_notices(&session).len(), 1);
+        assert_eq!(session.history_len(), len_before + 2);
+    }
+
+    #[test]
+    fn a_retried_turn_appends_the_manifest_only_once() {
+        let (mut session, mut backend) = manifest_session();
+        // The provider fails after the notice was appended; the turn is retried
+        // against the same session and the same registry.
+        let failing = FakeLlmProvider::new(Vec::new());
+        session
+            .respond_with_provider(&mut backend, "hello", &failing, None)
+            .expect_err("the fake provider has no reply");
+        assert_eq!(capability_notices(&session).len(), 1);
+        assert_eq!(session.history_len(), 1, "only the manifest is recorded");
+
+        let retry = FakeLlmProvider::new(vec![assistant_reply("retried")]);
+        session
+            .respond_with_provider(&mut backend, "hello", &retry, None)
+            .expect("retried turn");
+
+        assert_eq!(
+            capability_notices(&session).len(),
+            1,
+            "the retry must not append the same manifest twice"
+        );
+        assert_eq!(session.history_len(), 3);
+    }
+
+    #[test]
+    fn compaction_clears_the_memo_and_the_next_request_appends_the_full_list() {
+        let (mut session, mut backend) = manifest_session();
+        let first = FakeLlmProvider::new(vec![assistant_reply("first")]);
+        session
+            .respond_with_provider(&mut backend, "hello", &first, None)
+            .expect("first turn");
+        assert!(session.capability_memo.is_some());
+        assert_eq!(capability_notices(&session).len(), 1);
+
+        // Push the history over the compaction threshold. The old manifest is
+        // part of the oldest prefix, so the summary replaces it.
+        for i in 0..80 {
+            session.history.push(json!({
+                "role": "user",
+                "content": format!("{}旧消息{i}", "甲".repeat(20_000)),
+            }));
+        }
+        for i in 0..10 {
+            session.history.push(json!({
+                "role": "assistant",
+                "content": format!("{}最近{i}", "乙".repeat(20_000)),
+            }));
+        }
+        session.recount_tokens();
+        assert!(session.estimated_tokens > COMPACT_AT_TOKENS);
+
+        // First completion is the compaction summary, second is the turn.
+        let provider = FakeLlmProvider::new(vec![
+            assistant_reply("人物：甲。事实：乙。决定：丙。"),
+            assistant_reply("after compact"),
+        ]);
+        session
+            .respond_with_provider(&mut backend, "again", &provider, None)
+            .expect("turn after compaction");
+
+        let notices = capability_notices(&session);
+        assert_eq!(
+            notices.len(),
+            1,
+            "the summarised manifest is replaced by a fresh full list"
+        );
+        let text = notices[0]["content"].as_str().expect("manifest text");
+        assert_eq!(
+            capability_notice_kind(notices[0]),
+            Some(CapabilityNoticeKind::Full)
+        );
+        assert!(text.contains("vision: ocr_image, video_frames, shrink_image"));
+        assert!(session.history_value(0).expect("memory").to_string().contains("早前对话摘要"));
+    }
+
+    #[test]
+    fn the_manifest_memo_survives_a_snapshot_round_trip() {
+        let (mut session, mut backend) = manifest_session();
+        let provider = FakeLlmProvider::new(vec![assistant_reply("first")]);
+        session
+            .respond_with_provider(&mut backend, "hello", &provider, None)
+            .expect("first turn");
+        let memo = session.capability_memo.clone();
+
+        let snapshot = session.to_snapshot();
+        assert_eq!(snapshot.capability_memo, memo);
+        let restored = AgentSession::from_snapshot(snapshot).expect("restore");
+
+        assert_eq!(restored.capability_memo, memo);
+        // A restored session that already has the manifest must not repeat it.
+        let mut restored = restored;
+        let mut restored_backend = CapabilityTestBackend::new(manifest_capabilities());
+        let provider = FakeLlmProvider::new(vec![assistant_reply("second")]);
+        restored
+            .respond_with_provider(&mut restored_backend, "again", &provider, None)
+            .expect("turn after restore");
+        assert_eq!(capability_notices(&restored).len(), 1);
     }
 }

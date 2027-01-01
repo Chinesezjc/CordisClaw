@@ -587,6 +587,7 @@ fn seed_orphan_snapshot(fixtures: &Path, session_id: &str) {
         estimated_tokens: 0,
         require_end_tool: false,
         soul_key: String::new(),
+        capability_memo: None,
     };
     fs::write(
         sessions.join(format!("{session_id}.json")),
@@ -623,6 +624,7 @@ fn a_restored_session_adopts_the_current_llm_transport() {
         estimated_tokens: 0,
         require_end_tool: false,
         soul_key: String::new(),
+        capability_memo: None,
     };
     fs::write(
         sessions.join("agent-session-restored-1.json"),

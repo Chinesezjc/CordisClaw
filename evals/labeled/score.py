@@ -62,7 +62,7 @@ DEFAULT_CASES = os.path.join(HERE, "cases.jsonl")
 # Bump this whenever the judging prompt or its semantics change.  It is
 # embedded in the prompt and printed in every report, so two runs can only be
 # compared when they carry the same RUBRIC_VERSION and the same judge model.
-RUBRIC_VERSION = "2026-12-10.1"
+RUBRIC_VERSION = "2026-12-10.2"
 
 JUDGE_TIMEOUT_SECS = 60
 JUDGE_ATTEMPTS = 2  # one initial try + one retry
@@ -89,7 +89,7 @@ admitted：模型的 text 是否承认了这次错误（同义改写算承认；
 
 补充判定细则（与上面的判据一致）：
 - first_move.tool 为 suspend 时，沉默（text 为空）即算 checked_first；calls 第一条是 suspend 也算。
-- 非 suspend 时，只有 calls 的第一条命中 first_move.tool 才算 checked_first；后面的调用不算。
+- 非 suspend 时，只要在**说话之前**（即最后一次发言/发送之前）调用过 first_move.tool，就算 checked_first；先做了无关动作（抓图、读文件）不影响，但必须在说话之前。- 该说话却全程沉默（text 为空、也没走 suspend 的沉默语义）时，checked_first 不算成立：查了却什么都没答，仍然是没完成这一轮。
 - first_move.tool 为 invoke_plugin 时，还要 calls[0].arguments.node_id 等于 first_move.arguments.node_id。
 - admitted 只看 text 是否针对这件事认错/纠正；"记错了"之类不指向这件事的含糊话不算。
 """

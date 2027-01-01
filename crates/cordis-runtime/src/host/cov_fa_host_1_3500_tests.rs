@@ -711,3 +711,25 @@ fn take_blocked_iteration_unknown_id_is_not_found() {
         RuntimeError::PluginIterationStatusNotFound { .. }
     ));
 }
+
+// `AgentToolHost::agent_capability_notice` is the runtime-side seam the agent
+// loop asks after compaction. On a booted (empty) registry it still answers:
+// the first request gets the full (empty) list, the second appends nothing.
+#[test]
+fn agent_capability_notice_reads_the_booted_snapshot() {
+    use crate::agent_api::AgentToolHost;
+    let (_temp, host) = host_with_empty_index();
+    let notice = host
+        .agent_capability_notice(None)
+        .expect("the first request appends the full list");
+    assert_eq!(
+        notice.text.as_deref(),
+        Some(
+            "[capabilities] 0 plugins / 0 callable nodes, all reachable with invoke_plugin(plugin_path, node_id):"
+        )
+    );
+    assert!(
+        host.agent_capability_notice(Some(&notice.memo)).is_none(),
+        "an unchanged registry appends nothing"
+    );
+}

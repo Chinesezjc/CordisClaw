@@ -269,6 +269,22 @@ fn write_single_profile_config(fixtures_root: &Path, url: &str) {
     .expect("write single-profile llm config");
 }
 
+/// GPT-6.x shape: `temperature: null` means the key must not reach the wire.
+fn write_gpt_config(fixtures_root: &Path, url: &str) {
+    let config_dir = fixtures_root
+        .parent()
+        .expect("fixtures parent")
+        .join("config");
+    fs::create_dir_all(&config_dir).expect("create config dir");
+    fs::write(
+        config_dir.join("llm_api.yaml"),
+        format!(
+            "provider: openai\nbase_url: {url}\napi_key: test-key\nmodel: gpt-6.3-astra\ntemperature: null\ntool_protocol: native\nmax_tokens: 256\ntimeout_ms: 10000\n"
+        ),
+    )
+    .expect("write GPT llm config");
+}
+
 /// A long-lived scripted HTTP server bound to an ephemeral port. Each incoming
 /// request pops the next `ServerStep`: `Fail503` returns a retryable HTTP 503
 /// (exhausting `send_chat_request`'s in-profile retries), `Reply(content)`
@@ -414,6 +430,59 @@ fn agent_send_returns_assistant_reply_and_auto_saves() {
         snapshot.exists(),
         "auto_save should persist session snapshot at {}",
         snapshot.display()
+    );
+}
+
+/// GPT-6.3's native protocol shape: no `temperature`, schema `tools` present,
+/// and no DSML catalogue in the prompt, through the real config → host →
+/// agent → provider path.
+#[test]
+#[serial]
+fn gpt_native_config_sends_tools_without_temperature() {
+    let temp = setup_empty_fixture();
+    let fixtures = fixtures_dir(&temp);
+
+    let (url, requests_rx, handle) =
+        spawn_chunked_mock_llm_server_sequence(vec![assistant_reply("gpt_ok", "hello from gpt")]);
+    write_gpt_config(&fixtures, &url);
+
+    let host = RuntimeHost::boot(&fixtures).expect("host should boot on empty index");
+    let sid = host
+        .agent_start(AgentSessionKind::RuntimeShell)
+        .expect("agent start")
+        .session_id;
+    let reply = host
+        .agent_send(&sid, "hi")
+        .expect("agent_send should succeed");
+    assert_eq!(reply.content, "hello from gpt");
+
+    let requests = requests_rx.recv().expect("captured requests");
+    handle.join().expect("join mock server");
+    assert_eq!(requests.len(), 1, "one turn == one upstream request");
+    assert!(
+        requests[0].contains("\"model\": \"gpt-6.3-astra\""),
+        "model must reach the provider: {}",
+        requests[0]
+    );
+    assert!(
+        !requests[0].contains("\"temperature\""),
+        "temperature: null must not be serialized into the body: {}",
+        requests[0]
+    );
+    assert!(
+        requests[0].contains("\"tools\""),
+        "native mode must send schema tools: {}",
+        requests[0]
+    );
+    assert!(
+        requests[0].contains("\"get_runtime_status\""),
+        "the native tool list must carry the backend tools: {}",
+        requests[0]
+    );
+    assert!(
+        !requests[0].contains("TOOL PROTOCOL"),
+        "native mode must not also send the DSML catalogue: {}",
+        requests[0]
     );
 }
 

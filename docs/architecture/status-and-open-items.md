@@ -2,7 +2,7 @@
 
 ## 1. 判定口径
 
-- 本文基于当前仓库现状整理，最近更新：2026-12-28。
+- 本文基于当前仓库现状整理，最近更新：2027-01-02。
 - 历史规划蓝图已经吸收进 [design-blueprint.md](./design-blueprint.md)，因此本文结论来自三类证据的交叉比对：
   - 设计蓝图：[design-blueprint.md](./design-blueprint.md)
   - 架构文档：[system-overview.md](./system-overview.md)、[contracts-and-loading.md](./contracts-and-loading.md)、[runtime-semantics.md](./runtime-semantics.md)、[maintenance-guide.md](./maintenance-guide.md)
@@ -1099,7 +1099,8 @@ LRU 淘汰时同步删除。
 JSON 扫描器读不懂它，于是那一轮**一个调用都没有**：渠道会话不调 `suspend`，
 一直 nudge 到上限，机器人沉默。与其继续纠正模型，不如把它的写法变成官方协议。
 
-**改法**：`crates/cordis-agent/src/dsml.rs` 成为唯一的协议实现。
+**改法**：DSML 方言成为唯一的协议实现（现位于
+`crates/cordis-plugin-sdk/src/dsml.rs`，kernel 与 provider 共用）。
 
 - `parse` 接受 `<|DSML|calls>` / `<|DSML|invoke name=…>` / `<|DSML|parameter name=…>`，
   管道符两种宽度（`|` 与全角 `｜`）都收，标签名后允许空格；
@@ -1793,55 +1794,155 @@ security 回归测试覆盖）；agent lib 断言 spec
 搜索（同两条）；spill 上限（低于上限不动、超限先删最旧、缺目录、嵌套目录、
 符号链接不计数、stat 失败跳过、环境变量开关、`sweep_data_dir` 同时执行两条规则）。
 
-### 3.52 恢复会话时跟随当前配置的传输段（2026-12-28）
+### 3.52 GPT-6.3 接入：temperature 可选（2027-01-01）
 
-**事故**：DeepSeek 余额耗尽（402）后把 `config/llm_api.yaml` 的 `base_url` 与
-`api_key_env` 改到本机网关，重启后请求**仍发往旧端点**——693 个 session
-快照各自存了一份 `LlmApiConfig`，恢复时照抄快照里的 `base_url` /
-`api_key_env`。只能停服务手工改 690 个 JSON 文件。
+**发现**：网关的 GPT-6.3 是 `gpt-6.3-astra`。直连的流式/非流式、`tool_calls`、
+`max_tokens=384000` 都通，但带 `temperature` 一律 400
+`Unsupported parameter: 'temperature' is not supported with this model`
+（GPT-6.1/6.2/6.3 相同）。CordisClaw 的请求体当时无条件带 `temperature`，
+摘要请求还写死 0.2，所以只改模型名会立刻打穿。
 
 **改动**：
 
-- `LlmApiConfig::adopt_transport_from(&mut self, current)`（`config.rs`）：
-  只采纳传输段（`base_url` / `api_key_env` / `organization` / `project` /
-  `timeout_ms` / `stream_timeout_secs`）。`model` / `temperature` /
-  `max_tokens` 留在快照里——那是会话选定的请求形状。
-- `detect_crash_and_recover`（`host/mod.rs`）：恢复每个快照前调用它，
-  用**本次启动**的 `config_value().llm_api` 覆盖传输段。
-- 测试替身 `TestSession::to_snapshot` 改为返回自己的 `self.config`
-  （原来返回 `LlmApiConfig::default()`，把恢复后的配置藏在默认值后面）。
+- `LlmApiConfig.temperature` 改为 `Option<f32>`（`config.rs`）：缺省仍是
+  `Some(0.2)`，显式 `temperature: null` 表示不发送该键；快照仍序列化成 null，
+  恢复时不会落回缺省值。
+- `crates/cordis-agent/src/imp.rs`：主请求与摘要请求都走 `apply_temperature`
+  条件写入；摘要改用会话自己的温度，不再硬编码 0.2。
+- 测试：config 的缺省/null/快照往返；agent 主请求和摘要请求带/不带温度的用例；
+  `host_llm_coverage` 增加从 YAML 一路到 provider 请求体的 `temperature: null`
+  集成用例。
+- 文档：`docs/configuration.md` 与 `config.example/llm_api.yaml` 注明 null 语义。
 
-**测试**：`adopt_transport_from` 的字段级单测（传输段换了、请求形状没换）；
-`a_restored_session_adopts_the_current_llm_transport` 落盘一份旧端点快照、
-boot 后恢复的会话 base_url/api_key_env/timeout_ms 等于当前配置、model 仍是
-快照里的旧值。
+**线上试点**：只切 QQ 群 `975594881` 的会话
+（`agent-session-1793381492493-1`，config 同步为
+`provider: openai / model: gpt-6.3-astra / temperature: null`）；其他群仍用
+`deepseek-flash`。重启后恢复 693 个 session，三条服务 healthy；实测该群请求日志
+为 `model=gpt-6.3-astra`。GPT-6.3 按 DSML 方言输出调用，kernel 能打捞；但 provider
+的 text-only recovery 仍把 DSML 文本当成「没有工具调用」再问两次，所以每个回合
+约 3 次上游请求，在 2749 条历史上单次等待 30–60 秒。试点期间模型连续选择
+`suspend`，群内没有发出消息。回放（临时数据目录、channel dry-run）验证了工具
+调用链路，并出现同一 `qq_send` 被重复发出的现象；这是 DSML 文本 + recovery 的
+既有行为，不是换模型引入的。识别修复与 native 协议切换见 3.53。
 
-### 3.53 条数兜底降到 4000，并在请求前裁一次（2026-12-28）
+### 3.53 DSH 式 native 工具协议 + DSML 识别与 kernel 共用 parser（2027-01-01）
 
-**事故**：改到本机网关后，群里最活跃的那个会话报 `400 request transform
-failed`。把请求体按条数二分：**4096 条短消息可以通过，4100 条就失败**；同样是
-4096 条再塞 1 MB 内容也通过 —— 限制是**消息条数**，不是体积。该会话有 5577
-条，而压缩按 token 触发（645k < 800k），条数兜底（8192）也没到，于是谁都没裁。
+**根因**：3.39 把方言改成 `<|DSML|invoke name=…>` 后，provider 的
+`content_has_dsml_call` 仍只认上一代 `<|DSML|calls>{…}</|DSML|calls>` JSON 信封。
+合法的当前 DSML 调用被判成「纯正文」，provider 于是再问两次；模型把同一调用
+重抄，造成 3 倍请求和重复发送。DSH 的 agent loop 直接发 native `tools`，模型回
+结构化 `tool-call`，没有 text-only 重试。
 
-**改动**：`AGENT_HISTORY_MESSAGE_LIMIT` 8192 → 4000（留出两条 system + 当前
-user 的余量）；`respond_loop` 在组装请求前也调一次 `trim_history()`，恢复出来
-的会话在下一条请求就裁，而不是等这一轮记完交换才发现超了（网关拒绝时那一轮
-根本走不到结尾）。
+**改动**：
 
-**代价**：那个群最老的 ~1577 条历史被裁掉；压缩仍是按 token 触发，所以这次没有
-摘要兜住它们。
+- DSML parser 从 `crates/cordis-agent/src/dsml.rs` 挪到
+  `crates/cordis-plugin-sdk/src/dsml.rs`，`cordis-agent` 重新导出；kernel 与 provider
+  共用同一实现。`content_has_dsml_call` 先调 `dsml::parse`，旧 JSON 信封继续兼容。
+- `LlmApiConfig` 增加 `tool_protocol: dsml|native`（缺省 `dsml`，随会话快照）。
+  `native` 时 agent loop 把 `AgentToolSpec.parameters` 转成 OpenAI function `tools`
+  放进请求体（含 `suspend`），不再注入 DSML system 消息；`dsml` 模式不变。
+- 提示词中性化：base prompt 不再写「写 DSML 块 / 没有 native function calling」；
+  CLI 入站包装去掉「DSML block」。DSML 专属指令只由 DSML 协议消息承载。
+- 测试：parser 单测随文件迁移；config 缺省/native/快照；agent 的 native 请求体
+  （tools、无 DSML）与旧 DSML 请求体；provider 的当前方言/旧信封/全角/损坏判定；
+  `host_llm_coverage` 增加从 YAML 到 provider 的 native 请求；新增
+  `text_only_turn_dsml_current_call` 端到端确认合法 DSML 不再触发恢复。
+- 文档：`docs/configuration.md`、`fixtures/plugins/llm_openai/docs/human/overview.md`、
+  `docs/rs-files-responsibility.md`。
 
-### 3.54 条数只是触发条件，压的还是 token 摘要（2026-12-30）
+**验证**：root 与 `llm_openai` 的 clippy 都零 warning；`imp.rs` 6198/6198、
+`dsml.rs` 467/467、config 新行均覆盖。GPT-6.3 native replay 的 6 个 turn 全部
+`finish_reason=tool_calls`，没有 text-only recovery、没有 DSML salvage，工具调用
+（`web_search` / `search_code` / `web_fetch` / `qq_send`）没有重复；对比 DSML
+replay 的 3 次恢复与重复 `qq_send`。
 
-3.53 把条数兜底降到 4000 后，超限会话是**静默丢最老的消息**。现在压缩多一条触发
-条件：`history.len() > COMPACT_AT_MESSAGES`（3000）也走 `compact_history`——真摘要
-仍然按 token 预算（`KEEP_RECENT_TOKENS` = 300k），最近窗口同时受
-`KEEP_RECENT_MESSAGES`（2000 条）约束，避免"每条很短所以 token 没超、条数超了"
-撑破 4096 条；4000 条兜底留作压不动时的最后一道。
+**线上**：重建 `llm_openai` 工件（`rebuilt=14`）；群 `975594881` 的会话与全局
+config 加 `tool_protocol: native`，重启后恢复 693 个 session、三条服务 healthy。
+随后把 `data/sessions/index.json` 绑定的其余 8 个 QQ 群会话也切成
+`provider: openai / model: gpt-6.3-astra / temperature: null / tool_protocol: native`
+（20:36 重启后生效；飞书会话未动）。回滚备份：
+`config/llm_api.yaml.bak-dsml-before-native-20270101`、
+`data/session-backups/gpt63-native-20270101/` 与
+`data/session-backups/all-qq-gpt63-20270101-final/`。
 
-实测（那个 4001 条的群会话）：`agent_compact removed=2000 kept=2001
-tokens_before=526644 tokens_after=245348 summary_chars=1317`，随后请求
-`messages=2005`，不再 400。
+### 3.54 prompt-cache usage 观测与逐消息 miss（2027-01-01）
+
+**直接探针**：网关的 `/chat/completions` 自动做前缀缓存，300k 前缀首次 miss
+（写缓存 `300032`）约 14.97s，第二次 hit（`cached=300023`）约 4.04s，TTL 30 分钟；
+流式请求和带 `tools` 的请求同样命中。
+
+**改动**：[llm_openai](/root/CordisClaw/fixtures/plugins/llm_openai/src/lib.rs)
+解析最终 SSE chunk 的 `usage`，在 `CORDIS_LLM_DEBUG=1` 时每个上游响应打一行
+`prompt_tokens / cached_tokens / cache_write_tokens / completion_tokens /
+reasoning_tokens / total_tokens`；新增 `usage_tests`。不改请求行为。
+
+**生产实测**（群 `975594881`，20:57–21:03）：
+
+| 请求 | prompt | cached | cache_write | 耗时 |
+|---|---:|---:|---:|---:|
+| 重启后首轮 | 237,697 | 0 | 237,694 | 44s |
+| 同回合第二次 | 237,920 | 237,694 | 223 | 39s |
+| 下一条新消息首轮 | 237,978 | 13,330 | 224,645 | 32s |
+| 同回合第二次 | 238,163 | 237,975 | 185 | 39s |
+| 再下一条新消息首轮 | 238,230 | 13,330 | 224,897 | 45s |
+
+**结论**：缓存不是没生效；同一回合的后续调用几乎全命中，但**每个新用户消息的首轮只
+命中固定的 13,330 个 token，后面约 224k 重新写缓存**，这正是逐消息 cache miss。
+真实 prompt 约 238k，本地 `chars/2` 的 317k 是保守高估。即使命中，238k 真实上下文
+一次仍需约 39s，说明 cache hit 只省 prefill，长上下文本身的模型成本仍在。
+
+**请求体 diff（21:10–21:12 连抓三条，开 `CORDIS_LLM_DUMP=1`）**：三条请求的
+system prompt（32,347 字符）、`tools`（26 个，14,270 字符）和 `messages[0..2762]`
+全部逐字节相同，**唯一变化是最后一条 `role:user` 的当前 batch**。这几轮都是
+`turn produced no tool call → silent`，agent 没有把上一轮用户消息写进 history，
+所以 history 条数一直是 2764。13,330 的命中是稳定的 system prompt/tools 前缀
+（无 tools 时约 11,141），不是动态 system prompt 里的某一段。
+
+**受控探针（不带 `cache_control`）**：构造 100 对（约 19k token）完全相同的
+user/assistant history，只改最后一条 user；两次都是 `cached=0 / cache_write=19,224`。
+带稳定 `prompt_cache_key` 也一样。网关的缓存不是任意公共前缀缓存，而是**只有上一条
+请求完整作为前缀时才复用**；同一回合的 tool 后续调用能命中，是因为它确实扩展了上一条
+请求。DSH 的 `session.deriveMessages()` 把完整消息日志交给下一请求，request-cache
+测试明确断言每条后者是前者的 byte-identical prefix；CordisClaw 的 history 是压缩
+transcript（静默轮丢用户消息、tool 轮用可见文本替代 tool_calls/tool 消息、batch
+wrapper/notes 被剥掉），所以每条新消息的请求都不是上一条请求的扩展，只剩 system
+prompt 能命中。
+
+**早期 `cache_control` 探针（已更正）**：曾在 19k history 上看到 `cache_control`
+命中；后来在**全新唯一 history**、system/developer role、正确 GPT-6 字段
+（`prompt_cache_options` + `prompt_cache_breakpoint`）、稳定 key、等待 10/60 秒的复测
+中，Chat Completions 始终只命中 system/tools（`13,330` / 无 tools 时 `11,141`），
+history 约 `19k` 不命中；此前的命中是复用了更早同内容请求留下的 cache entry。
+生产 21:44–21:50 的 `cached=13,330` 也是 system/tools；同回合 follow-up 的
+`236,346` 来自自动扩展缓存。`cache_control` 不是 GPT-6 Astra 的字段，Chat
+Completions 也不按 Codex 规则缓存 history。
+
+**Codex/Responses 规则（最终定位）**：GPT-6 Astra 的 history cache 必须走
+`/v1/responses`，system prompt 是 leading **`developer`** input item（不是顶层
+`instructions`，也不是 Chat Completions 的 system message），使用
+`prompt_cache_options: {"mode":"explicit","ttl":"30m"}`，在最后一条历史 user 的
+`input_text` 上放 `prompt_cache_breakpoint: {"mode":"explicit"}`，并带稳定
+`prompt_cache_key`。实测：
+
+- 100 对合成历史、`input_tokens=19,427`：call2 `cached=19,317`；
+- 生产 2,762 条历史、`input_tokens=231,098`：call2 `cached=230,854`。
+
+**修复（2027-01-01 23:26）**：`llm_openai` 已增加 GPT-6 Responses transport：
+`LlmApiConfig.wire_api: responses`（随传输配置 adoption，`gpt-6`/`gpt-5.6+` 才走
+Responses，DeepSeek 等模型回退 Chat）；请求转换为 leading developer + Responses
+input（user `input_text` / assistant `output_text` / `function_call` /
+`function_call_output` / `input_image` / 扁平 tools）；最后一条历史 user 打
+`prompt_cache_breakpoint`，带 `prompt_cache_options` 和来自
+`AgentBackend.prompt_cache_key()` 的稳定会话 key；Responses SSE/usage 解析回现有
+`LlmMessage`/usage 日志。kernel 的 Chat Completions `cache_control` marker 已移除。
+上线后通过新二进制直接抽测 30 条真实历史 + 26 tools：call1
+`endpoint=/v1/responses prompt=19,764 cached=0 write=19,520`，call2 同前缀
+`cached=19,520 write=0`；生产目标群 00:28:48 第一条新消息
+`prompt=233,265 cached=0 write=228,086`，00:29:16 第二条（带图）消息
+`prompt=235,993 cached=228,086 write=0`，线上复核通过。规则来源：Codex 的
+`upgrading-to-gpt-6-astra.md`（`prompt_cache_options.ttl` / cache boundaries）、
+Azure 提示缓存文档（`prompt_cache_breakpoint`、leading developer、最多 4 个写入）、
+以及 senpi #8569（Astra 只在 leading developer 下缓存，Chat Completions 路径不缓存）。
 
 ## 4. 部分完成
 
@@ -3433,6 +3534,44 @@ cd fixtures/plugins/expr/lexer && cargo test --lib  # excluded, external tests o
 - [x] WebSocket 事件接收（5.2.36 移植 `qq_ws_serve` Task 节点：tungstenite WS 服务器接收线上 Napcat ws 端口的 OneBot v11 事件；出站仍走 HTTP API）
 - [x] 事件订阅 / 常驻运行（`qq_ws_serve` 作为 `NodeType::Task` 长驻，start/stop 生命周期 + 优雅停机）
 - [ ] 出站也走 WS（当前出站仍是 HTTP client）
+
+### 5.9 每个新消息的首轮 prompt-cache miss（2027-01-01 发现，2027-01-02 线上复核闭合）
+
+- [x] **定位**：抓三条 Chat Completions 请求体 diff，system prompt（32,347 字符）、
+  `tools`（26 个）和 `messages[0..2762]` 全部逐字节相同，唯一变化是最后一条
+  `role:user` 的当前 batch；静默轮不写 history，history 条数一直是 2764。生产新消息
+  只命中 `cached=13,330`（system/tools），同回合 follow-up 的 `cached=236,346` 是
+  自动扩展缓存。
+- [x] **Chat Completions 复核**：`cache_control` 不是 GPT-6 Astra 的字段；即使换用
+  `prompt_cache_options` + `prompt_cache_breakpoint`、system/developer role、稳定
+  `prompt_cache_key`，在全新唯一 history 上等待 10/60 秒，Chat Completions 仍只命中
+  system/tools（13,330 / 无 tools 时 11,141），约 19k 的 history 不命中。此前看到的
+  命中是复用了更早同内容请求留下的 cache entry。
+- [x] **Codex/Responses 验证**：注册的 GPT-6 Astra 规则要求 `/v1/responses` + leading
+  `developer` input item + `prompt_cache_options: {"mode":"explicit","ttl":"30m"}` +
+  最后一条历史 user 的 `prompt_cache_breakpoint` + 稳定 `prompt_cache_key`。实测
+  100 对/19,427 input tokens 的 call2 `cached=19,317`；生产 2,762 条历史/231,098 input
+  tokens 的 call2 `cached=230,854`。当时的 production provider 仍走 Chat Completions，
+  所以拿不到这个 cache。
+- [x] **修复**：`llm_openai` 已增加 Responses transport：`wire_api`/传输 adoption、
+  模型 gate（gpt-6/gpt-5.6+ 才走 Responses，DeepSeek 仍 Chat）、leading developer、
+  `input_text`/`output_text`/`input_image`、扁平 tools、`function_call` /
+  `function_call_output`、最后一条历史 user 的 `prompt_cache_breakpoint`、
+  `prompt_cache_options`、来自 session id 的 `prompt_cache_key`、Responses SSE/usage
+  解析；kernel 的 Chat `cache_control` marker 已移除。新增 SDK/config/agent/provider
+  测试（provider mock SSE 覆盖文本、工具、DeepSeek fallback、cache breakpoint）。
+  workspace/agent/runtime 单测与 clippy 通过（一次 `agent_tools` 测试在并行负载下
+  报 Broken pipe，单跑和全套 runtime/agent lib 重跑均通过）。线上 `wire_api: responses`
+  + `prompt_cache_control: true` 已写入并重启。
+- [x] **上线抽测**：用新二进制直接 invoke provider，30 条真实历史 + 26 tools：
+  call1 `endpoint=/v1/responses prompt=19,764 cached=0 write=19,520`，call2 同前缀
+  `cached=19,520 write=0`。
+- [x] **线上复核**（2027-01-02）：群 `975594881` 00:28:48 第一条新消息
+  `endpoint=/v1/responses prompt=233,265 cached=0 write=228,086`；00:29:16 同群第二条
+  （带图）消息 `prompt=235,993 cached=228,086 write=0`。会话快照
+  `wire_api: responses / prompt_cache_control: true` 已落盘；重启后 5 次 GPT-6 请求
+  全部走 `/v1/responses`，没有 provider 错误；三条服务 healthy。这两轮 bot 都以
+  suspend 结束，群里没有可见回复，是模型/策略选择而非传输失败。
 
 ## 6. 建议优先级
 

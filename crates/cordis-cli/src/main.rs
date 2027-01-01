@@ -449,7 +449,7 @@ fn wrap_inbox_batch(combined: &str) -> String {
          and do not claim someone is asking you a question unless the question is in this batch or in the thread it continues. \
          Whether to answer is decided by the `[reply policy: ...]` line (see the plugin instructions) plus that context — \
          if the message is clearly between other people, end the turn by calling the suspend tool \
-         (the DSML block described in the tool protocol) and send nothing."
+         and send nothing."
     )
 }
 
@@ -4135,6 +4135,10 @@ mod inbox_framing_tests {
         // Channel-neutral: no protocol name leaks into runtime framing.
         assert!(!wrapped.contains("QQ"));
         assert!(!wrapped.contains("Feishu"));
+        assert!(
+            !wrapped.contains("DSML"),
+            "the inbox framing must not assume a tool protocol: {wrapped}"
+        );
     }
 
     // 判断是否接话必须以对话历史为依据；不能再有"不是对你说的就 suspend"这种

@@ -2222,10 +2222,7 @@ mod tests {
         );
         // A screen with no such claim says so, rather than omitting the check.
         let quiet = review_prompt(&[]);
-        assert!(
-            quiet.contains("这一屏里上述说法出现了 0 次"),
-            "{quiet}"
-        );
+        assert!(quiet.contains("这一屏里上述说法出现了 0 次"), "{quiet}");
     }
 
     #[test]

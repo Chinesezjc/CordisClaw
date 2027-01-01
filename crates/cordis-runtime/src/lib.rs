@@ -2,6 +2,7 @@ pub mod agent_api;
 pub mod agent_loop;
 pub mod agent_toolchain;
 pub mod agent_tools;
+pub mod capability_manifest;
 pub mod command_router;
 pub mod config;
 pub mod context;

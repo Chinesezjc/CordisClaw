@@ -1,0 +1,26 @@
+[package]
+name = "code"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+crate-type = ["rlib", "dylib"]
+
+[package.metadata.cordis]
+plugin_path = "code"
+abi_kind = "rust"
+declared_nodes = []
+children = []
+# New plugins are scaffolded before any build runs, so docs/agent/interfaces.json
+# cannot exist yet; the build generates it. Without this opt-in the scaffold
+# check rejects the plugin and the iteration that created it can never land.
+allow_generated_docs = true
+
+[package.metadata.cordis.abi_fingerprint]
+crate_hash = "crate_code_v1"
+api_hash = "api_v2"
+
+[dependencies]
+cordis-plugin-sdk = { path = "../../../crates/cordis-plugin-sdk" }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }

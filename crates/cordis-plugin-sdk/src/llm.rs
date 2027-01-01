@@ -22,6 +22,16 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+/// Provider wire API. Chat Completions is the historical shape; GPT-6 Astra's
+/// prompt cache and native tool calls use the Responses API.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum WireApi {
+    #[default]
+    Chat,
+    Responses,
+}
+
 /// 一次补全请求。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct LlmCompletionRequest {
@@ -58,6 +68,16 @@ pub struct LlmTransportConfig {
     pub project: Option<String>,
     pub timeout_ms: u64,
     pub stream_timeout_secs: u64,
+    /// Which wire API the provider should use. The provider may fall back to
+    /// Chat Completions for models that do not support Responses.
+    #[serde(default)]
+    pub wire_api: WireApi,
+    /// Enable the provider-specific prompt-cache breakpoint.
+    #[serde(default)]
+    pub prompt_cache_control: bool,
+    /// Stable per-session key for prompt-cache routing/accounting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_cache_key: Option<String>,
 }
 
 /// 一次补全的结果。
@@ -132,6 +152,9 @@ mod tests {
             project: None,
             timeout_ms: 60_000,
             stream_timeout_secs: 60,
+            wire_api: WireApi::Responses,
+            prompt_cache_control: true,
+            prompt_cache_key: Some("session-1".to_string()),
         };
         let with_sink = LlmCompletionRequest {
             body: json!({"model": "gpt-4.1-mini", "messages": []}),

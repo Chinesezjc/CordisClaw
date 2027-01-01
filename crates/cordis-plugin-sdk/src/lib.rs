@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 
+pub mod dsml;
 pub mod llm;
 pub mod service_threads;
 pub mod workflow;

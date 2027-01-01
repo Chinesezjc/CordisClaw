@@ -37,5 +37,6 @@ members = [
     "soul_store",
     "llm_openai",
     "image_gen",
+    "code",
 ]
 resolver = "2"

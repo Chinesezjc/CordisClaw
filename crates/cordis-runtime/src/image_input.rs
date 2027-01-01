@@ -170,13 +170,36 @@ pub fn fetch_http(url: &str, timeout_ms: u64) -> Result<Vec<u8>, String> {
         .get(url)
         .send()
         .map_err(|err| format!("request: {err}"))?;
-    if !response.status().is_success() {
-        return Err(format!("status {}", response.status()));
+    let status = response.status();
+    if !status.is_success() {
+        let body = response.text().unwrap_or_default();
+        return Err(describe_http_failure(status, &body));
     }
     response
         .bytes()
         .map(|bytes| bytes.to_vec())
         .map_err(|err| format!("body: {err}"))
+}
+
+/// 非 2xx 的错误文本：`status <code>`，上游给了理由时追加 `: <retmsg>`。
+///
+/// 为什么带上响应体：QQ 的图片直链过期后返回 400 +
+/// `{"retcode":-5503007,"retmsg":"download url has expired"}`，只报
+/// `status 400 Bad Request` 看不出是"链接过期"还是"图没了"。
+fn describe_http_failure(status: reqwest::StatusCode, body: &str) -> String {
+    match upstream_reason(body) {
+        Some(reason) => format!("status {status}: {reason}"),
+        None => format!("status {status}"),
+    }
+}
+
+/// 从响应体里取上游的 `retmsg`（只认 JSON 对象里的字符串字段）。
+///
+/// 非 JSON、缺字段、字段不是字符串一律返回 `None`，错误文本保持原来的
+/// `status ...` 形状。
+fn upstream_reason(body: &str) -> Option<String> {
+    let value: Value = serde_json::from_str(body).ok()?;
+    value.get("retmsg")?.as_str().map(str::to_string)
 }
 
 /// 标准 base64（带 `=` 填充）。自己实现 20 行，省掉一个新依赖。
@@ -408,5 +431,58 @@ mod tests {
         // 127.0.0.1:1 必定拒绝连接：走 request 错误臂，不需要真网。
         let err = fetch_http("http://127.0.0.1:1/x.png", 200).expect_err("must fail");
         assert!(err.starts_with("request:"), "err={err}");
+    }
+
+    /// 起一个只应答一次的 HTTP server，原样返回 `status_line` + `payload`。
+    fn serve_response(status_line: &str, payload: &[u8]) -> (String, std::thread::JoinHandle<()>) {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind server");
+        let addr = listener.local_addr().expect("addr");
+        let head = format!(
+            "HTTP/1.1 {status_line}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            payload.len()
+        );
+        let body = payload.to_vec();
+        let server = std::thread::spawn(move || {
+            let mut stream = listener.accept().expect("accept").0;
+            let mut buf = [0u8; 512];
+            let _ = stream.read(&mut buf);
+            let _ = stream.write_all(head.as_bytes());
+            let _ = stream.write_all(&body);
+        });
+        (format!("http://{addr}/image.png"), server)
+    }
+
+    #[test]
+    fn fetch_http_appends_the_upstream_retmsg_to_a_400() {
+        let body = br#"{"retcode":-5503007,"retmsg":"download url has expired","retryflag":0}"#;
+        let (url, server) = serve_response("400 Bad Request", body);
+        let err = fetch_http(&url, 2_000).expect_err("400");
+        let _ = server.join();
+        let expected = "status 400 Bad Request: download url has expired";
+        assert_eq!(err, expected);
+    }
+
+    #[test]
+    fn fetch_http_keeps_the_plain_status_for_a_non_json_body() {
+        let (url, server) = serve_response("400 Bad Request", b"<html>expired</html>");
+        let err = fetch_http(&url, 2_000).expect_err("400");
+        let _ = server.join();
+        // 只有 `status ` 前缀，不追加任何上游理由。
+        assert_eq!(err, "status 400 Bad Request");
+    }
+
+    #[test]
+    fn upstream_reason_reads_only_a_string_retmsg() {
+        assert_eq!(
+            upstream_reason(r#"{"retmsg":"download url has expired"}"#).as_deref(),
+            Some("download url has expired")
+        );
+        assert_eq!(upstream_reason(r#"{"retcode":0}"#), None);
+        assert_eq!(upstream_reason(r#"{"retmsg":42}"#), None);
+        assert_eq!(upstream_reason(r#"["not","an","object"]"#), None);
+        assert_eq!(upstream_reason("<html>expired</html>"), None);
     }
 }

@@ -7,6 +7,7 @@
 | 文件 | 职责定位 | 关键入口 |
 |---|---|---|
 | `crates/cordis-plugin-sdk/src/lib.rs` | shell/expr 等外部 dylib 插件共用的 Rust ABI、docs helper 与导出宏 | `RustPluginApiV2`、`plugin_docs()`、`node_doc()`、`export_plugin_api!` |
+| `crates/cordis-plugin-sdk/src/dsml.rs` | 工具调用的 DSML 方言解析/渲染；kernel 与 provider 共用，避免两边对“什么算一个调用”的判定分叉 | `parse()`、`render()`、`looks_like_dsml()` |
 | `crates/cordis-plugin-sdk/src/service_threads.rs` | 插件后台线程的注册/join 契约：`ServiceThreads::spawn` 返回 `ThreadTicket`，runtime 在 unload 前 join；`allow_plugin_unload!` 显式声明可卸载 | `ServiceThreads`、`ThreadTicket`、`JoinOutcome`、`_cordis_join_service_threads`、`_cordis_allows_unload` |
 | `crates/cordis-plugin-sdk/src/llm.rs` | kernel↔provider 插件的 LLM 契约类型；只以 JSON 过 payload，不改 vtable 布局故无需 ABI bump | `LlmCompletionRequest`、`LlmCompletion`、`LlmMessage`、`LlmStreamFrame` |
 | `crates/cordis-plugin-sdk/src/workflow.rs` | 非宏 async workflow 作者接口：受控 await 原语、wait 句柄、runtime 提交/轮询/取消边界 | `WorkflowRuntime`、`WorkflowSession`、`WaitSpec`、`WaitFuture` |
@@ -94,7 +95,9 @@
 ## 6b. Agent 层 (`crates/cordis-agent/src/`、`crates/cordis-runtime/src/agent_tools.rs`、`agent_toolchain.rs`)
 
 > **2026-10-31 已移出 kernel**：循环本体（`AgentSession`、`ShellAgentSession`、
-> DSML 解析、prompt 组装、工具分派）住在 `crates/cordis-agent/src/imp.rs`；
+> prompt 组装、工具分派）住在 `crates/cordis-agent/src/imp.rs`；DSML 方言的
+> parser 已挪到 `crates/cordis-plugin-sdk/src/dsml.rs`，供 provider 与 kernel
+> 共用；
 > 接缝留在 `crates/cordis-runtime/src/agent_api.rs`（traits + DTOs）与
 > `agent_loop.rs`（`AgentLoop` + 注册表 + 测试替身）。kernel 不再默认安装任何
 > loop——由 `cordis-cli` 调 `cordis_agent::install()` 注入，与
@@ -106,7 +109,7 @@
 
 | 职责定位 | 关键入口 |
 |---|---|
-| 统一的 LLM agent 会话：SSE 流解析、tool-calling loop（最多 96 轮，overflow 保留 partial history P1-31）、重试/超时管理（4xx 不重试 P1-35，budget 合并 P1-37）、消息历史（单一阈值 `estimated_tokens > COMPACT_AT_TOKENS` 触发真摘要、失败兜底永不清空、压缩后重算 estimated_tokens，5.2.59；图片按张计入 estimate 且摘要保留图片标记，5.2.57）、快照落盘前把内联图片换成带缓存地址的占位符（5.2.57/3.38，模型可用 `view_image` 取回）、orphan-User cleanup（P2-31）、内核自省工具（get_runtime_status/list_plugins/list_nodes/get_kernel_status/get_kernel_issues）的 tool call/result 不写入跨轮持久化历史（5.2.36）；两个后端：`RuntimeShellAgentBackend`（26 个交互式工具，含 `view_image`、`run_command`；P2-1 边界收敛待做）和 `PluginIterationAgentBackend`（scaffold/edit/verify 工具集，含同一个 `run_command`） | `AgentSession::respond` / `respond_inner`、`ShellAgentSession`、`AgentToolHost` trait、`estimate_message_tokens()`、`summarize_message_content()`、`PendingSessionAction`（P1-25 self-lookup 侧信道） |
+| 统一的 LLM agent 会话：SSE 流解析、tool-calling loop（最多 96 轮，overflow 保留 partial history P1-31）、重试/超时管理（4xx 不重试 P1-35，budget 合并 P1-37）、消息历史（单一阈值 `estimated_tokens > COMPACT_AT_TOKENS` 触发真摘要、失败兜底永不清空、压缩后重算 estimated_tokens，5.2.59；图片按张计入 estimate 且摘要保留图片标记，5.2.57）、**压缩之后按需注入能力清单**（指纹存 `capability_memo`、随快照持久化、`install_memory` 清空，3.50）、快照落盘前把内联图片换成带缓存地址的占位符（5.2.57/3.38，模型可用 `view_image` 取回）、orphan-User cleanup（P2-31）、内核自省工具（get_runtime_status/list_plugins/list_nodes/get_kernel_status/get_kernel_issues）的 tool call/result 不写入跨轮持久化历史（5.2.36）；两个后端：`RuntimeShellAgentBackend`（26 个交互式工具，含 `view_image`、`run_command`；P2-1 边界收敛待做）和 `PluginIterationAgentBackend`（scaffold/edit/verify 工具集，含同一个 `run_command`） | `AgentSession::respond` / `respond_inner`、`ShellAgentSession`、`AgentToolHost` trait、`estimate_message_tokens()`、`summarize_message_content()`、`PendingSessionAction`（P1-25 self-lookup 侧信道） |
 | `image_input.rs`：入站图片 → 多模态 content part（纯逻辑 + 注入式 fetch）。魔数嗅探 png/jpeg/webp/gif、base64 内联、按 `runtime.images` 预算做张数/字节/超时裁剪并把跳过原因交给调用方打日志；`user_content_with_images` 在无图时返回纯字符串，保证既有请求体形状不变（5.2.41） | `plan_image_parts()`、`plan_for_settings()`、`user_content_with_images()`、`fetch_http()` |
 | `image_budget.rs`：**发送前**的图片字节预算（纯函数，无 I/O）。输入按时间顺序的 messages + 字节预算，从最老的图片开始规划剥离直到总量 ≤ 预算；base64 大小按 `ceil(len/3)*4` 精确折算，占位符带 `sha256:<前8位>`、`<W>x<H> <fmt>`（拿不到就退化）与可取回的 `path data/media/<sha256>`。调用方是 agent 的 `respond_inner` 与 `to_snapshot`（落盘前 `strip_inline_images` 剥掉全部 base64），占位符就地写回 history（5.2.56 字节预算 / 5.2.57 快照） | `plan_image_omissions()`、`apply_image_omissions()`、`enforce_image_budget()`、`strip_inline_images()`、`image_parts_bytes()`、`INLINE_IMAGE_BUDGET_BYTES` |
 | `image_cache.rs`：**内容寻址**的图片缓存 `data/media/<sha256>`。下载入口 `caching_fetcher` 把入站图片原始字节落盘（已存在则跳过写，临时文件 + rename）；生图插件把渲染字节写成 `data/media/<sha256>.png`。`load_part` 支撑 `view_image` 工具把被预算剥成占位符的图片按路径或摘要取回成 `image_url` part：完整 64 位摘要（`sha256:<hex>` 或裸 hex）精确定位 `<hex>.png`（兼容旧的 `<hex>`），8~63 位按唯一前缀匹配；路径入口在完整摘要时也回退 `<hex>.png`。只接受 `data/media/<name>` 形状，绝对路径/`..`/子目录/URL 一律拒。测试全部注入临时目录，不碰仓库 `data/`（3.38） | `store()`、`fetch_and_cache()`、`caching_fetcher()`、`load_part()`、`digest_hex()`、`placeholder_path()`、`parse_sha256()`、`resolve_sha256()`、`resolve_path()`、`MEDIA_DIR` |
@@ -135,16 +138,18 @@
 | 文件 | 职责定位 | 关键入口 |
 |---|---|---|
 | `crates/cordis-runtime/src/lib.rs` | crate 对外模块导出 | `pub mod core/.../kernel`、`#[cfg(test)] mod testutil` |
+| `crates/cordis-runtime/src/capability_manifest.rs` | 按需能力清单：`plugin → agent_accessible node ids` 映射、sha256 指纹、全量/增量格式与来源前缀识别；`RuntimeSnapshot::capability_notice()` 从已注册 manifest 生成，供 agent 循环在压缩之后、发请求之前调用（3.50） | `prepare_capability_notice()`、`CapabilityMemo`、`CapabilityNotice`、`capability_notice_kind()`、`RuntimeSnapshot::capability_notice()` |
 | `crates/cordis-runtime/src/testutil.rs` | `#[cfg(test)]` 单测公共工具：全 crate 唯一的 euid 特权探测点，root 下声明式跳过文件权限故障注入测试 | `skip_if_root()` |
 | `crates/cordis-runtime/src/llm_sink.rs` | token 流式旁路的 host 侧：TCP 回环监听、行分隔 JSON 帧解析、握手校验。帧判定与超时判定抽成纯函数以便全覆盖 | `SinkListener::bind()`、`classify_frame()`、`TokenSink` |
 | `crates/cordis-runtime/src/host.rs` | 常驻宿主：持有当前快照、执行原子 `reload`、保留 kernel 状态并清理 retired snapshots；snapshot 目录 GC（跨 hash 目录孤儿回收 + 退出时回收 live staged root） | `RuntimeHost::boot()`、`RuntimeHost::reload()`、`cleanup_orphaned_snapshot_roots()`、`RuntimeHost::cleanup_live_snapshot()` |
 | `crates/cordis-runtime/src/guard.rs` | 确定性危机护栏（Kernel 机制；纯函数、无 I/O、无 LLM）：高精度危机短语命中即返回固定求助回复（含真实热线），`FLOOD_WARNING` 供 prompt 层复用；模糊片段（`想死你了`/`笑死`）刻意不收，避免误报把日常玩笑当求助。重复/刷屏判定已交给 prompt 层 conduct 规则，本模块不再有代码级 repeat brake | `crisis_reply()`、`CRISIS_REPLY`、`FLOOD_WARNING` |
-| `crates/cordis-cli/src/main.rs` | 进程入口（原 `crates/cordis-runtime/src/main.rs`）：加载 fixtures、`serve`、通用 invoke、导出图 HTML、运行 auto-update、`gc` 回收 snapshot 目录、prepare/sync/refresh 构建命令；`main()` 一开始把 `cordis_tooling::CargoBuilder` 注入 runtime 的 `PluginBuilder` 接缝 | `main()` |
+| `crates/cordis-cli/src/main.rs` | 进程入口（原 `crates/cordis-runtime/src/main.rs`）：加载 fixtures、`serve`、`replay` 评测重放、通用 invoke、导出图 HTML、运行 auto-update、`gc` 回收 snapshot 目录、prepare/sync/refresh 构建命令；`main()` 一开始把 `cordis_tooling::CargoBuilder` 注入 runtime 的 `PluginBuilder` 接缝 | `main()`、`run_replay()` |
 
 ## 8b. CLI crate (`crates/cordis-cli`)
 
 | 文件 | 职责定位 | 关键入口 |
 |---|---|---|
+| `crates/cordis-cli/src/replay.rs` | 只用于评测的重放驱动器：解析 `cases.jsonl`（`input` 原文 + `context` 的 `input`/`text`，兼容 `text: null` 的静默轮次）、每条 case 起独立会话并把 context 逐条 `inject_turn` 进历史、捕获本轮 `tool_events` 与 `delivered_text` 语义的正文、按 `preds.jsonl` 逐行输出。单条 case 在独立 worker 上跑，超时/panic/LLM 错误都退化成 `{"id":…,"calls":[],"text":""}` 并继续下一条；`ReplayHost` trait 让整套格式/顺序/失败路径用假 host 离线测 | `parse_args()`、`parse_cases()`、`replay()`、`run_case()`、`write_predictions()` |
 | `crates/cordis-cli/Cargo.toml` | 二进制 crate：`[[bin]] name = "cordis-runtime"`（**二进制名保持不变**，systemd / `scripts/*.sh` 仍按 `target/debug/cordis-runtime` 调用）；依赖 `cordis-runtime` + `cordis-tooling` | — |
 
 ## 9. Runtime 测试 (`crates/cordis-runtime/tests`)
