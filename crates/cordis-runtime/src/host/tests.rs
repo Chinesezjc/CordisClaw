@@ -429,6 +429,18 @@ fn shared_host_declares_the_qq_terminal_send_action() {
     assert_eq!(actions, vec![serde_json::json!({"tool": "respond"})]);
 }
 
+/// The host pairs each system_hint with its plugin path so the behavior layer
+/// can keep the active channel's block without dropping unrelated plugin hints.
+#[test]
+fn shared_host_exposes_plugin_hint_entries_with_plugin_paths() {
+    let host = shared_host();
+    let entries = crate::agent_api::AgentToolHost::agent_plugin_hint_entries(host);
+    let paths: Vec<&str> = entries.iter().map(|(path, _)| path.as_str()).collect();
+    assert!(paths.contains(&"qq"), "{paths:?}");
+    assert!(paths.contains(&"feishu"), "{paths:?}");
+    assert!(entries.iter().all(|(_, hint)| !hint.is_empty()));
+}
+
 /// The fixed behavior plugin is loaded by the fixture host: the trait path
 /// forwards to the host, invokes the plugin, and fails open to the caller on a
 /// malformed context.

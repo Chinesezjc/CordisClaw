@@ -91,6 +91,14 @@ pub trait AgentToolHost {
     /// injected automatically without hardcoding them in the kernel.
     fn agent_plugin_hints(&self) -> Vec<String>;
 
+    /// The plugin-specific hint blocks paired with their owning plugin path.
+    /// Hosts that can name the source use this so a behavior layer can keep
+    /// only the current channel's block; the flat list remains for older
+    /// callers and fallback prompts.
+    fn agent_plugin_hint_entries(&self) -> Vec<(String, String)> {
+        Vec::new()
+    }
+
     /// Render the interaction behavior suffix from the iterable behavior
     /// capability node.
     ///
@@ -587,6 +595,7 @@ mod default_seam_tests {
         assert!(host.agent_reload_runtime("plugin").is_err());
         assert!(host.agent_build_plugins("plugin").is_err());
         assert!(host.agent_plugin_hints().is_empty());
+        assert!(host.agent_plugin_hint_entries().is_empty());
         assert_eq!(
             host.agent_behavior_prompt(&serde_json::json!({}))
                 .expect("default behavior seam"),

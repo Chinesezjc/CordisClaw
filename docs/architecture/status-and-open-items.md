@@ -3615,8 +3615,13 @@ kernel 只保留安全/权限、工具执行、回合循环、会话和 provider
   schema 时调 `get_kernel_status`/`list_nodes`）；shell 会话仍保留目录。单元测试覆盖
   渠道省略、渠道 hints 保留和 shell 保留。原生 26 个工具和 QQ/Feishu 的
   turn-contract 大段提示仍在，M4b 继续。
-- [ ] **M4b 原生工具过滤 / 渠道 hints 集中**：behavior 插件按会话暴露原生子集，
-  kernel 强制执行；QQ/Feishu 的 turn-contract 提示迁入 behavior 插件并按需加载。
+- [x] **M4b 渠道 hints 按来源隔离**：`AgentToolHost::agent_plugin_hint_entries` 把
+  每个 system_hint 与 plugin path 配对；behavior 插件在 `qq:`/`feishu:` 会话里用
+  结构化 entries，只丢掉另一个 channel 的 hint，保留非 channel 插件 hints 和当前
+  channel hint；raw fallback 仍去掉 catalog。新增 host shared-entry 测试和插件
+  QQ/Feishu/其他插件 hints 测试。
+- [ ] **M4c 原生工具过滤**：behavior 插件按会话暴露 native tool 子集，kernel 强制
+  执行；把 QQ/Feishu 的 turn-contract 提示进一步迁入 behavior 插件按需加载。
 - [ ] **M5 历史事故/环境观测按需检索**：不把每次聊天都用到的规则和历史案例
   全量塞进常驻提示。
 

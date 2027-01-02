@@ -43,6 +43,14 @@ from the suffix and adds a short note to call `get_kernel_status` / `list_nodes`
 when a node schema is needed. Shell sessions keep the full catalog. Channel
 instructions still ride with the suffix so channel mechanics stay explicit.
 
+## Channel hint entries
+
+The host supplies plugin hints with their owning plugin path. On `qq:` /
+`feishu:` sessions the behavior plugin keeps the current channel's hint and all
+non-channel plugin hints, dropping only the other channel's protocol block. Older
+hosts without structured entries fall back to the raw hint list, where the full
+node catalog is still omitted on channel sessions.
+
 ## Node
 
 - **agent_behavior** — render the prompt suffix from a behavior context
