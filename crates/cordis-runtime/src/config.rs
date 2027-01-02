@@ -625,8 +625,7 @@ mod llm_profile_tests {
         let reg = LlmProfileRegistry::from_yaml_value(missing).unwrap();
         assert_eq!(reg.default_profile().api.wire_api, WireApi::Chat);
 
-        let responses: serde_yaml::Value =
-            serde_yaml::from_str("wire_api: responses\n").unwrap();
+        let responses: serde_yaml::Value = serde_yaml::from_str("wire_api: responses\n").unwrap();
         let reg = LlmProfileRegistry::from_yaml_value(responses).unwrap();
         let api = &reg.default_profile().api;
         assert_eq!(api.wire_api, WireApi::Responses);

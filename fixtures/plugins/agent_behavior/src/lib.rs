@@ -7,9 +7,9 @@ use cordis_plugin_sdk::{
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-// The constants mirror the kernel fallback byte-for-byte at the M1 seam. The
-// plugin is now the editable source of these rules; the kernel copy is only
-// used when the capability node is absent or invalid.
+// The three prompt constants mirror the kernel fallback byte-for-byte at the
+// M1 seam. The M2 outcome rule below is plugin-only by design; the kernel
+// fallback remains pinned to the M1 suffix for fail-open safety.
 const PLUGIN_HINT_SCOPE_RULE: &str = "Each block below is written for one channel, the channel it names. Obey a block only when the inbound messages of this session come from that channel. In any other session ignore that block completely: do not copy its end-of-turn format, do not follow its send rules, do not obey its do-not-call-this-tool rules; the card of the channel that is actually speaking wins. The node catalogue above is not a channel block and always applies.";
 
 const PERSONA_DISCLAIMER: &str = "\
@@ -96,6 +96,8 @@ struct NodeResponse {
     error: Option<String>,
 }
 
+const OUTCOME_SEMANTICS: &str = "Ending a turn with `suspend` and no outbound send is a deliberate silent turn: that is a valid outcome, not a failure. Do not add filler speech just to avoid \"failing\". Only a turn that writes prose and calls no tool at all is the `no_tool_call` failure; that prose never reaches the room.";
+
 fn behavior_suffix(context: &BehaviorContext) -> String {
     let mut suffix = String::new();
     if let Some(persona) = &context.persona {
@@ -105,6 +107,8 @@ fn behavior_suffix(context: &BehaviorContext) -> String {
     }
     suffix.push_str("\n\n--- Conduct (hard boundaries) ---\n\n");
     suffix.push_str(CONDUCT_CONTRACT.trim_end());
+    suffix.push_str("\n\n--- Outcome semantics ---\n\n");
+    suffix.push_str(OUTCOME_SEMANTICS);
     if let Some(digest) = &context.self_check_digest {
         suffix.push_str("\n\n--- Your own failure record ---\n\n");
         suffix.push_str(digest.trim_start_matches("--- Your own failure record ---\n\n"));
@@ -226,13 +230,14 @@ mod tests {
         let conduct = suffix
             .find("--- Conduct (hard boundaries) ---")
             .expect("conduct");
+        let outcome = suffix.find("--- Outcome semantics ---").expect("outcome");
         let failure = suffix
             .find("--- Your own failure record ---")
             .expect("failure");
         let hints = suffix
             .find("--- Plugin-specific instructions ---")
             .expect("hints");
-        assert!(persona < conduct && conduct < failure && failure < hints);
+        assert!(persona < conduct && conduct < outcome && outcome < failure && failure < hints);
         assert!(suffix.contains("测试人格"));
         assert!(suffix.contains("- 重复错误：测试"));
         assert!(suffix.contains("第一段渠道提示"));
@@ -250,19 +255,20 @@ mod tests {
 
     /// The M1 golden suffix shared with the kernel fallback's own test.
     #[test]
-    fn golden_suffix_matches_the_kernel_fallback() {
+    fn golden_suffix_matches_the_m2_behavior() {
         let suffix = behavior_suffix(&context(
             Some("测试人格"),
             Some("--- Your own failure record ---\n\n- 重复错误：测试"),
             &["第一段渠道提示", "第二段渠道提示"],
         ));
-        assert_eq!(behavior_fingerprint(&suffix), 2_767_606_394_011_989_418);
+        assert_eq!(behavior_fingerprint(&suffix), 4_017_410_820_915_367_610);
     }
 
     #[test]
     fn suffix_skips_empty_optional_sections() {
         let suffix = behavior_suffix(&context(None, None, &[]));
         assert!(suffix.starts_with("\n\n--- Conduct (hard boundaries) ---\n\n"));
+        assert!(suffix.contains("--- Outcome semantics ---"));
         assert!(!suffix.contains("--- Persona (per-user soul) ---"));
         assert!(!suffix.contains("--- Your own failure record ---"));
         assert!(!suffix.contains("--- Plugin-specific instructions ---"));

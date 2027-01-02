@@ -2005,6 +2005,25 @@ mod tests {
         assert_eq!(empty.count, 1);
     }
 
+    /// A suspend-only turn is deliberate silence, not a failure signature.
+    /// The scanner skips every assistant turn that ran a tool; this pins the
+    /// exact shape the behavior plugin calls out.
+    #[test]
+    fn a_suspend_only_turn_is_intentional_silence_not_a_no_tool_call() {
+        let dir = tempfile::tempdir().unwrap();
+        let transcript = serde_json::json!([
+            {"kind": "assistant", "content": "", "tools": ["suspend"]}
+        ]);
+        std::fs::write(
+            dir.path().join("a.json"),
+            serde_json::to_string(&serde_json::json!({"transcript": transcript})).unwrap(),
+        )
+        .unwrap();
+        let report = scan(dir.path());
+        assert_eq!(report.scanned_turns, 1);
+        assert!(report.signatures.is_empty());
+    }
+
     #[test]
     fn recent_exchanges_pair_a_reply_with_what_followed_it() {
         let dir = tempfile::tempdir().unwrap();

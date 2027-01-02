@@ -223,10 +223,7 @@ fn render_changed(added: &[String], removed: &[String]) -> String {
 impl crate::host::RuntimeSnapshot {
     /// The manifest state for one request, read from the registered metadata
     /// (`capabilities(false)` opens no dylib).
-    pub fn capability_notice(
-        &self,
-        previous: Option<&CapabilityMemo>,
-    ) -> Option<CapabilityNotice> {
+    pub fn capability_notice(&self, previous: Option<&CapabilityMemo>) -> Option<CapabilityNotice> {
         prepare_capability_notice(&self.capabilities(false), previous)
     }
 }
@@ -296,7 +293,10 @@ mod tests {
         assert!(!text.contains("vision_private_helper"));
         // A plugin with no callable node gets no empty line.
         assert!(!text.contains("empty:"));
-        assert_eq!(capability_notice_kind(&json_notice(&text)), Some(CapabilityNoticeKind::Full));
+        assert_eq!(
+            capability_notice_kind(&json_notice(&text)),
+            Some(CapabilityNoticeKind::Full)
+        );
         assert!(!notice.memo.fingerprint.is_empty());
     }
 
@@ -350,16 +350,17 @@ mod tests {
         // The unchanged entry is not mentioned anywhere.
         assert!(!text.contains("expr_entry"));
         assert!(!text.contains("ocr_image"));
-        assert_eq!(capability_notice_kind(&json_notice(&text)), Some(CapabilityNoticeKind::Changed));
+        assert_eq!(
+            capability_notice_kind(&json_notice(&text)),
+            Some(CapabilityNoticeKind::Changed)
+        );
     }
 
     #[test]
     fn a_removed_only_change_has_no_added_line() {
         let first = prepare_capability_notice(&capabilities(), None).unwrap();
         let mut changed = capabilities();
-        changed
-            .plugins
-            .retain(|plugin| plugin.path != "expr");
+        changed.plugins.retain(|plugin| plugin.path != "expr");
         let notice = prepare_capability_notice(&changed, Some(&first.memo)).unwrap();
         assert_eq!(
             notice.text.as_deref(),
@@ -375,10 +376,15 @@ mod tests {
         // The set is identical; only the remembered hash is stale. This is the
         // guard that keeps a reordered/refreshed memo from re-appending.
         memo.fingerprint = "stale".to_string();
-        let notice = prepare_capability_notice(&capabilities(), Some(&memo))
-            .expect("memo is refreshed");
+        let notice =
+            prepare_capability_notice(&capabilities(), Some(&memo)).expect("memo is refreshed");
         assert!(notice.text.is_none());
-        assert_eq!(notice.memo, prepare_capability_notice(&capabilities(), None).unwrap().memo);
+        assert_eq!(
+            notice.memo,
+            prepare_capability_notice(&capabilities(), None)
+                .unwrap()
+                .memo
+        );
     }
 
     #[test]

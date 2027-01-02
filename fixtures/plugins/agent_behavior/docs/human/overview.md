@@ -17,6 +17,14 @@ tone/persona, conduct, incident-derived instructions, and how plugin hints are
 composed. The kernel appends a safety floor independently; this plugin cannot
 remove it.
 
+## Outcome semantics
+
+The plugin tells the model that ending a turn with `suspend` and no outbound send
+is deliberate silence, a valid outcome — not a failure. Only prose that calls no
+tool at all is the `no_tool_call` failure. The kernel `selfcheck` already skips
+assistant turns that ran tools (including `suspend`), so this rule removes the
+model's misreading rather than changing failure accounting.
+
 ## Node
 
 - **agent_behavior** — render the prompt suffix from a behavior context
