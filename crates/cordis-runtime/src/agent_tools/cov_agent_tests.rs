@@ -1139,7 +1139,10 @@ fn search_code_truncates_a_long_matched_line() {
     let text = value["matches"][0]["text"].as_str().expect("text");
     assert!(text.starts_with("needle "), "{text}");
     assert!(text.ends_with("… (5007 chars)"), "{text}");
-    assert_eq!(text.chars().count(), 2000 + "… (5007 chars)".chars().count());
+    assert_eq!(
+        text.chars().count(),
+        2000 + "… (5007 chars)".chars().count()
+    );
 }
 
 #[test]
