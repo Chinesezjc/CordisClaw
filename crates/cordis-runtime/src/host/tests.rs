@@ -332,6 +332,50 @@ fn parse_behavior_reply_rejects_provider_failures_and_malformed_payloads() {
 }
 
 #[test]
+fn parse_behavior_terminal_actions_accepts_an_array() {
+    let actions = super::parse_behavior_terminal_actions(
+        r#"{"ok":true,"terminal_actions":[{"tool":"invoke_plugin","plugin_path":"qq","node_id":"qq_send"}]}"#,
+    )
+    .expect("terminal actions");
+    assert_eq!(actions.len(), 1);
+    assert_eq!(actions[0]["node_id"], "qq_send");
+
+    let empty = super::parse_behavior_terminal_actions(r#"{"ok":true}"#).expect("missing defaults");
+    assert!(empty.is_empty());
+}
+
+#[test]
+fn parse_behavior_terminal_actions_rejects_bad_payloads() {
+    let err = super::parse_behavior_terminal_actions(r#"{"ok":false,"error":"broken"}"#)
+        .expect_err("ok=false must fail");
+    assert!(err.to_string().contains("broken"), "{err}");
+    let err = super::parse_behavior_terminal_actions(r#"{"ok":true,"terminal_actions":"no"}"#)
+        .expect_err("malformed array must fail");
+    assert!(
+        err.to_string().contains("malformed terminal_actions"),
+        "{err}"
+    );
+    let err = super::parse_behavior_terminal_actions("not json").expect_err("must fail");
+    assert!(err.to_string().contains("is not JSON"), "{err}");
+}
+
+#[test]
+fn parse_behavior_actions_response_maps_the_invocation_result() {
+    let actions = super::parse_behavior_actions_response(Ok(crate::plugin::abi::PluginResponse {
+        payload: r#"{"ok":true,"terminal_actions":[{"tool":"invoke_plugin"}]}"#.to_string(),
+    }))
+    .expect("valid response")
+    .expect("Some actions");
+    assert_eq!(actions.len(), 1);
+
+    let err = super::parse_behavior_actions_response(Err(RuntimeError::InvalidArgument {
+        message: "invoke failed".to_string(),
+    }))
+    .expect_err("invocation error must surface");
+    assert!(err.to_string().contains("invoke failed"), "{err}");
+}
+
+#[test]
 fn parse_behavior_response_maps_the_invocation_result() {
     let response = super::parse_behavior_response(Ok(crate::plugin::abi::PluginResponse {
         payload: r#"{"ok":true,"prompt_suffix":"rendered"}"#.to_string(),
@@ -344,6 +388,42 @@ fn parse_behavior_response_maps_the_invocation_result() {
     }))
     .expect_err("invocation error must surface");
     assert!(err.to_string().contains("invoke failed"), "{err}");
+}
+
+/// QQ is the first channel whose terminal send action is declared by the
+/// behavior plugin; the host exposes it without exposing the plugin node to
+/// the model.
+#[test]
+fn shared_host_declares_the_qq_terminal_send_action() {
+    let host = shared_host();
+    let context = serde_json::json!({
+        "session_id": "qq:group:975594881",
+        "persona": null,
+        "self_check_digest": null,
+        "plugin_hints": [],
+    });
+    let actions = crate::agent_api::AgentToolHost::agent_behavior_terminal_actions(host, &context)
+        .expect("terminal action trait call")
+        .expect("behavior plugin present");
+    assert_eq!(
+        actions,
+        vec![serde_json::json!({
+            "tool": "invoke_plugin",
+            "plugin_path": "qq",
+            "node_id": "qq_send"
+        })]
+    );
+
+    let feishu = serde_json::json!({
+        "session_id": "feishu:chat:1",
+        "persona": null,
+        "self_check_digest": null,
+        "plugin_hints": [],
+    });
+    let actions = crate::agent_api::AgentToolHost::agent_behavior_terminal_actions(host, &feishu)
+        .expect("non-qq session")
+        .expect("behavior plugin present");
+    assert!(actions.is_empty());
 }
 
 /// The fixed behavior plugin is loaded by the fixture host: the trait path

@@ -988,7 +988,7 @@ pub(crate) fn attach_sink_fields(payload: &mut serde_json::Value, sink: Option<(
 /// surface, not an arbitrary provider election. Missing or broken plugin
 /// output becomes a provider error; the agent backend then uses its built-in
 /// suffix.
-pub(crate) fn parse_behavior_reply(raw: &str) -> Result<String, RuntimeError> {
+fn parse_behavior_value(raw: &str) -> Result<serde_json::Value, RuntimeError> {
     let value: serde_json::Value =
         serde_json::from_str(raw).map_err(|err| RuntimeError::InvalidArgument {
             message: format!("agent_behavior reply is not JSON: {err}"),
@@ -1002,7 +1002,11 @@ pub(crate) fn parse_behavior_reply(raw: &str) -> Result<String, RuntimeError> {
             message: format!("agent_behavior: {detail}"),
         });
     }
-    value
+    Ok(value)
+}
+
+pub(crate) fn parse_behavior_reply(raw: &str) -> Result<String, RuntimeError> {
+    parse_behavior_value(raw)?
         .get("prompt_suffix")
         .and_then(serde_json::Value::as_str)
         .map(str::to_string)
@@ -1011,12 +1015,33 @@ pub(crate) fn parse_behavior_reply(raw: &str) -> Result<String, RuntimeError> {
         })
 }
 
+pub(crate) fn parse_behavior_terminal_actions(
+    raw: &str,
+) -> Result<Vec<serde_json::Value>, RuntimeError> {
+    let value = parse_behavior_value(raw)?;
+    match value.get("terminal_actions") {
+        None => Ok(Vec::new()),
+        Some(serde_json::Value::Array(actions)) => Ok(actions.clone()),
+        Some(_) => Err(RuntimeError::InvalidArgument {
+            message: "agent_behavior reply has a malformed terminal_actions field".to_string(),
+        }),
+    }
+}
+
 /// Convert a plugin invocation result into the host's optional behavior suffix.
 pub(crate) fn parse_behavior_response(
     response: Result<PluginResponse, RuntimeError>,
 ) -> Result<Option<String>, RuntimeError> {
     let response = response?;
     parse_behavior_reply(&response.payload).map(Some)
+}
+
+/// Convert a plugin invocation result into the host's optional terminal actions.
+pub(crate) fn parse_behavior_actions_response(
+    response: Result<PluginResponse, RuntimeError>,
+) -> Result<Option<Vec<serde_json::Value>>, RuntimeError> {
+    let response = response?;
+    parse_behavior_terminal_actions(&response.payload).map(Some)
 }
 
 /// 解析 provider 插件的回复。
@@ -1846,6 +1871,22 @@ impl RuntimeHost {
             "context": context,
         });
         parse_behavior_response(self.invoke(
+            "agent_behavior",
+            "agent_behavior",
+            payload.to_string(),
+        ))
+    }
+
+    /// Ask the iterable behavior plugin which tool calls close a channel turn.
+    pub(crate) fn behavior_terminal_actions(
+        &self,
+        context: &serde_json::Value,
+    ) -> Result<Option<Vec<serde_json::Value>>, RuntimeError> {
+        let payload = serde_json::json!({
+            "node_id": "agent_behavior",
+            "context": context,
+        });
+        parse_behavior_actions_response(self.invoke(
             "agent_behavior",
             "agent_behavior",
             payload.to_string(),

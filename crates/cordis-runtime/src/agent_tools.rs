@@ -616,6 +616,13 @@ impl AgentToolHost for RuntimeHost {
         self.behavior_prompt(context)
     }
 
+    fn agent_behavior_terminal_actions(
+        &self,
+        context: &Value,
+    ) -> Result<Option<Vec<Value>>, RuntimeError> {
+        self.behavior_terminal_actions(context)
+    }
+
     fn agent_plugin_hints(&self) -> Vec<String> {
         let snapshot = self.current_snapshot();
         // 目录直接由各插件的 node 文档渲染：id + 摘要 + 入参 + 出参。
