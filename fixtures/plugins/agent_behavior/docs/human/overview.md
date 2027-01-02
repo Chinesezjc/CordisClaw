@@ -33,6 +33,13 @@ delivers, so a normal reply no longer needs a second `suspend` call. A failed
 send does not close the turn. Feishu and a separate progress-message protocol
 are still pending.
 
+## Node discovery
+
+For `qq:` and `feishu:` sessions the plugin omits the host's leading full node catalog
+from the suffix and adds a short note to call `get_kernel_status` / `list_nodes`
+when a node schema is needed. Shell sessions keep the full catalog. Channel
+instructions still ride with the suffix so channel mechanics stay explicit.
+
 ## Node
 
 - **agent_behavior** — render the prompt suffix from a behavior context
