@@ -277,6 +277,11 @@ pub const AGENT_TOOL_END_TURN: &str = "suspend";
 /// turn; channel-specific send nodes remain available for extra messages.
 pub const AGENT_TOOL_RESPOND: &str = "respond";
 
+/// Load the current channel's full instructions/history on demand. The always-on
+/// behavior suffix keeps only the compact contract; the historical examples
+/// live behind this read-only tool.
+pub const AGENT_TOOL_RECALL_CHANNEL: &str = "recall_channel";
+
 /// Plugin-iteration sessions end when the agent records its summary: the
 /// prompt promises "it ends the session immediately", and the promotion
 /// pipeline reads that summary. Without this the loop kept asking for another
@@ -2499,6 +2504,11 @@ impl<'a, H: AgentToolHost + ?Sized> AgentBackend for RuntimeShellAgentBackend<'a
                 self.host
                     .agent_invoke_plugin(self.session_id, &plugin, &node, payload)
             }
+            AGENT_TOOL_RECALL_CHANNEL => {
+                parse_tool_value_arguments::<EmptyArgs>(arguments, name)?;
+                let entries = self.host.agent_plugin_hint_entries();
+                Ok(channel_hint_payload(&entries, self.session_id))
+            }
             AGENT_TOOL_GET_RUNTIME_STATUS => {
                 parse_tool_value_arguments::<EmptyArgs>(arguments, name)?;
                 self.host.agent_runtime_status()
@@ -3440,6 +3450,17 @@ fn channel_reply_route(
     Ok((plugin.to_string(), node.to_string(), payload))
 }
 
+/// Select the current channel's hint blocks for the on-demand recall tool.
+fn channel_hint_payload(entries: &[(String, String)], session_id: &str) -> Value {
+    let channel = session_id.split(':').next().unwrap_or("");
+    let hints: Vec<&str> = entries
+        .iter()
+        .filter(|(plugin_path, _)| plugin_path == channel)
+        .map(|(_, hint)| hint.as_str())
+        .collect();
+    json!({"ok": true, "channel": channel, "hints": hints})
+}
+
 /// Arguments for `start_task`: `node_fqn`, or `plugin_path` + `node_id`.
 #[derive(serde::Deserialize)]
 struct StartTaskArgs {
@@ -3649,6 +3670,15 @@ fn shell_agent_tools() -> Vec<AgentToolSpec> {
                     "reply_to": { "type": "string" }
                 },
                 "required": ["message"],
+                "additionalProperties": false,
+            }),
+        },
+        AgentToolSpec {
+            name: AGENT_TOOL_RECALL_CHANNEL,
+            description: "Return the current channel's full instructions, policy details, and historical examples on demand. Call this when you need channel-specific rules that are not in the always-on contract; read-only.",
+            parameters: json!({
+                "type": "object",
+                "properties": {},
                 "additionalProperties": false,
             }),
         },
@@ -5669,6 +5699,41 @@ mod tests {
 
         let err = channel_reply_route("ops:1", "hi", None).expect_err("unsupported session");
         assert!(err.to_string().contains("no channel target"), "{err}");
+    }
+
+    #[test]
+    fn recall_channel_returns_only_the_current_channel_hint() {
+        let entries = vec![
+            ("qq".to_string(), "QQ HINT".to_string()),
+            ("feishu".to_string(), "FEISHU HINT".to_string()),
+            ("web".to_string(), "WEB HINT".to_string()),
+        ];
+        let qq = channel_hint_payload(&entries, "qq:group:1");
+        assert_eq!(qq["channel"], "qq");
+        assert_eq!(qq["hints"], json!(["QQ HINT"]));
+
+        let feishu = channel_hint_payload(&entries, "feishu:chat:1");
+        assert_eq!(feishu["hints"], json!(["FEISHU HINT"]));
+
+        let shell = channel_hint_payload(&entries, "ops");
+        assert_eq!(shell["channel"], "ops");
+        assert_eq!(shell["hints"], json!([]));
+    }
+
+    #[test]
+    fn recall_channel_tool_executes_with_empty_host_entries() {
+        let host = FakeHost::default();
+        let mut backend = RuntimeShellAgentBackend {
+            host: &host,
+            session_id: "qq:group:1",
+            soul_key: String::new(),
+            behavior: OnceCell::new(),
+        };
+        let output = backend
+            .execute_tool(AGENT_TOOL_RECALL_CHANNEL, json!({}), &mut Vec::new())
+            .expect("recall");
+        assert_eq!(output["channel"], "qq");
+        assert_eq!(output["hints"], json!([]));
     }
 
     #[test]

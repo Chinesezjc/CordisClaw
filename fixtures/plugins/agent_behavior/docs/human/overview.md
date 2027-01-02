@@ -59,6 +59,15 @@ tools; the agent's session-tree/background/ops extras stay available to shell an
 driver sessions. The full plugin node catalog is not exposed directly; use
 `get_kernel_status` / `list_nodes` on demand.
 
+## On-demand channel history
+
+The always-on suffix keeps only the compact final/silent/send contract. With
+structured host hint entries, the current channel's full instruction block
+(including historical examples and policy details) is fetched on demand via the
+kernel `recall_channel` tool instead of being re-sent every turn. Non-channel
+plugin hints stay in the suffix; hosts without structured entries keep the raw
+fallback.
+
 ## Node
 
 - **agent_behavior** — render the prompt suffix from a behavior context

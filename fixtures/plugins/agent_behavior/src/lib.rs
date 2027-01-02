@@ -111,7 +111,9 @@ struct NodeResponse {
 }
 
 const CATALOG_PREFIX: &str = "Loaded plugins";
-const NODE_DISCOVERY_NOTE: &str = "The loaded-plugin node catalog is omitted on channel sessions to save context. When you need a plugin node's exact schema, call `get_kernel_status` or `list_nodes` first; the channel instructions below remain in effect.";
+const NODE_DISCOVERY_NOTE: &str = "The loaded-plugin node catalog is omitted on channel sessions to save context. When you need a plugin node's exact schema, call `get_kernel_status` or `list_nodes` first; the core channel rules below remain in effect.";
+
+const CHANNEL_ON_DEMAND_NOTE: &str = "The current channel's full instructions, policy details, and historical examples are not loaded by default. Call `recall_channel` on demand. Core rules still apply: use the native `respond` tool for a final reply, `suspend` for intentional silence, and channel send nodes through `invoke_plugin` only for extra/progress messages.";
 
 const OUTCOME_SEMANTICS: &str = "Ending a turn with `suspend` and no outbound send is a deliberate silent turn: that is a valid outcome, not a failure. Do not add filler speech just to avoid \"failing\". Only a turn that writes prose and calls no tool at all is the `no_tool_call` failure; that prose never reaches the room. A successful channel send that the runtime treats as terminal closes the turn by itself; do not call `suspend` after it. The native `respond` tool sends a final reply to the current channel and ends the turn; channel send tools remain available for extra messages.";
 
@@ -132,18 +134,12 @@ fn behavior_suffix(context: &BehaviorContext) -> String {
     suffix.push_str(OUTCOME_SEMANTICS);
     let channel_session =
         context.session_id.starts_with("qq:") || context.session_id.starts_with("feishu:");
-    let channel_plugin = if channel_session {
-        context.session_id.split(':').next().unwrap_or("")
-    } else {
-        ""
-    };
-    let plugin_hints = if channel_session && !context.plugin_hint_entries.is_empty() {
+    let using_entries = channel_session && !context.plugin_hint_entries.is_empty();
+    let plugin_hints = if using_entries {
         context
             .plugin_hint_entries
             .iter()
-            .filter(|entry| {
-                !is_channel_plugin(&entry.plugin_path) || entry.plugin_path == channel_plugin
-            })
+            .filter(|entry| !is_channel_plugin(&entry.plugin_path))
             .map(|entry| entry.hint.clone())
             .collect()
     } else {
@@ -160,6 +156,10 @@ fn behavior_suffix(context: &BehaviorContext) -> String {
     if channel_session {
         suffix.push_str("\n\n--- Node discovery ---\n\n");
         suffix.push_str(NODE_DISCOVERY_NOTE);
+        if using_entries {
+            suffix.push_str("\n\n--- Channel history on demand ---\n\n");
+            suffix.push_str(CHANNEL_ON_DEMAND_NOTE);
+        }
     }
     if let Some(digest) = &context.self_check_digest {
         suffix.push_str("\n\n--- Your own failure record ---\n\n");
@@ -180,6 +180,7 @@ fn behavior_suffix(context: &BehaviorContext) -> String {
 const CHANNEL_EXPOSED_TOOLS: &[&str] = &[
     "invoke_plugin",
     "respond",
+    "recall_channel",
     "get_self_check",
     "get_kernel_status",
     "list_plugins",
@@ -435,7 +436,7 @@ mod tests {
     }
 
     #[test]
-    fn channel_hint_entries_drop_only_the_other_channel() {
+    fn channel_hint_entries_are_moved_to_on_demand_recall() {
         let mut context = context_for_session(
             "qq:group:1",
             None,
@@ -461,11 +462,12 @@ mod tests {
         ];
         let suffix = behavior_suffix(&context);
         assert!(!suffix.contains("Loaded plugins"));
-        assert!(suffix.contains("QQ HINT"));
-        assert!(suffix.contains("WEB HINT"));
+        assert!(!suffix.contains("QQ HINT"));
         assert!(!suffix.contains("FEISHU HINT"));
+        assert!(suffix.contains("WEB HINT"));
         assert!(!suffix.contains("RAW HINT"));
         assert!(suffix.contains("--- Node discovery ---"));
+        assert!(suffix.contains("recall_channel"));
     }
 
     #[test]
@@ -492,6 +494,7 @@ mod tests {
         let tools = qq.exposed_tools.expect("channel allowlist");
         assert!(tools.contains(&"invoke_plugin".to_string()));
         assert!(tools.contains(&"respond".to_string()));
+        assert!(tools.contains(&"recall_channel".to_string()));
         assert!(tools.contains(&"list_plugins".to_string()));
         assert!(!tools.contains(&"my_team".to_string()));
         assert!(!tools.contains(&"start_task".to_string()));
