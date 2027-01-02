@@ -3607,8 +3607,13 @@ kernel 只保留安全/权限、工具执行、回合循环、会话和 provider
 - [ ] **M3b Feishu / 完整 respond-silent 协议**：把 Feishu 的最终回复也纳入
   terminal actions，并把“进度发送”和“最终回复”拆成两个动作/工具；模型不再需要
   猜测哪个 send 是终结。
-- [ ] **M4 工具分层暴露**：插件只暴露当前回合需要的工具子集，kernel 强制执行；
-  QQ/Feishu 的 turn-contract 提示迁入 behavior 插件。
+- [x] **M4a 节点目录按需**：`agent_behavior` 在 `qq:`/`feishu:` 会话里不再把 host
+  的首段全量 node catalog 灌进 suffix，改为一段 `Node discovery` 提示（需要节点
+  schema 时调 `get_kernel_status`/`list_nodes`）；shell 会话仍保留目录。单元测试覆盖
+  渠道省略、渠道 hints 保留和 shell 保留。原生 26 个工具和 QQ/Feishu 的
+  turn-contract 大段提示仍在，M4b 继续。
+- [ ] **M4b 原生工具过滤 / 渠道 hints 集中**：behavior 插件按会话暴露原生子集，
+  kernel 强制执行；QQ/Feishu 的 turn-contract 提示迁入 behavior 插件并按需加载。
 - [ ] **M5 历史事故/环境观测按需检索**：不把每次聊天都用到的规则和历史案例
   全量塞进常驻提示。
 

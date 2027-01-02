@@ -100,6 +100,9 @@ struct NodeResponse {
     error: Option<String>,
 }
 
+const CATALOG_PREFIX: &str = "Loaded plugins";
+const NODE_DISCOVERY_NOTE: &str = "The loaded-plugin node catalog is omitted on channel sessions to save context. When you need a plugin node's exact schema, call `get_kernel_status` or `list_nodes` first; the channel instructions below remain in effect.";
+
 const OUTCOME_SEMANTICS: &str = "Ending a turn with `suspend` and no outbound send is a deliberate silent turn: that is a valid outcome, not a failure. Do not add filler speech just to avoid \"failing\". Only a turn that writes prose and calls no tool at all is the `no_tool_call` failure; that prose never reaches the room. A successful channel send that the runtime treats as terminal closes the turn by itself; do not call `suspend` after it.";
 
 fn behavior_suffix(context: &BehaviorContext) -> String {
@@ -113,15 +116,27 @@ fn behavior_suffix(context: &BehaviorContext) -> String {
     suffix.push_str(CONDUCT_CONTRACT.trim_end());
     suffix.push_str("\n\n--- Outcome semantics ---\n\n");
     suffix.push_str(OUTCOME_SEMANTICS);
+    let channel_session =
+        context.session_id.starts_with("qq:") || context.session_id.starts_with("feishu:");
+    let mut plugin_hints = context.plugin_hints.clone();
+    let omitted_catalog = channel_session
+        && plugin_hints
+            .first()
+            .is_some_and(|hint| hint.starts_with(CATALOG_PREFIX));
+    if omitted_catalog {
+        plugin_hints.remove(0);
+        suffix.push_str("\n\n--- Node discovery ---\n\n");
+        suffix.push_str(NODE_DISCOVERY_NOTE);
+    }
     if let Some(digest) = &context.self_check_digest {
         suffix.push_str("\n\n--- Your own failure record ---\n\n");
         suffix.push_str(digest.trim_start_matches("--- Your own failure record ---\n\n"));
     }
-    if !context.plugin_hints.is_empty() {
+    if !plugin_hints.is_empty() {
         suffix.push_str("\n\n--- Plugin-specific instructions ---\n\n");
         suffix.push_str(PLUGIN_HINT_SCOPE_RULE);
         suffix.push_str("\n\n");
-        for hint in &context.plugin_hints {
+        for hint in &plugin_hints {
             suffix.push_str(hint);
             suffix.push_str("\n\n");
         }
@@ -304,6 +319,37 @@ mod tests {
             .expect("other");
             assert!(other.terminal_actions.is_empty(), "{session}");
         }
+    }
+
+    #[test]
+    fn channel_session_omits_the_node_catalog_and_keeps_channel_hints() {
+        let suffix = behavior_suffix(&context_for_session(
+            "qq:group:1",
+            None,
+            None,
+            &[
+                "Loaded plugins (this catalog is generated from node docs):\n  git ->\n    git_status",
+                "QQ channel instructions",
+            ],
+        ));
+        assert!(!suffix.contains("Loaded plugins"));
+        assert!(!suffix.contains("git_status"));
+        assert!(suffix.contains("QQ channel instructions"));
+        assert!(suffix.contains("--- Node discovery ---"));
+    }
+
+    #[test]
+    fn shell_session_keeps_the_node_catalog() {
+        let suffix = behavior_suffix(&context(
+            None,
+            None,
+            &[
+                "Loaded plugins (this catalog is generated from node docs):\n  git ->\n    git_status",
+            ],
+        ));
+        assert!(suffix.contains("Loaded plugins"));
+        assert!(suffix.contains("git_status"));
+        assert!(!suffix.contains("--- Node discovery ---"));
     }
 
     /// The M3 golden suffix includes the outcome semantics.
