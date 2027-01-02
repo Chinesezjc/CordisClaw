@@ -3633,8 +3633,10 @@ kernel 只保留安全/权限、工具执行、回合循环、会话和 provider
   `recall_channel` 按 session 前缀返回当前渠道完整规则/历史案例。非渠道插件
   hints 继续常驻；无 entries 的旧宿主保留 raw fallback。新增 recall 选择、工具
   执行、插件按需 note 与 allowlist 测试。
-- [ ] **M5b 人格/群记忆按需检索**：persona 和群记忆仍常驻；后续把可检索的
-  环境观测/群史迁出人格注入，接同一个 recall 机制。
+- [x] **M5b 人格长历史按需检索 / 群记忆确认**：persona 超过 4000 字符时只保留
+  预览并指向新 kernel 工具 `recall_persona`（返回完整 soul overlay）；短人格
+  原样常驻。QQ 群记忆本来就是 pointer-only、按需用 `qq_get_group_memory` 读取，
+  这次补确认。新增长/短人格 suffix、recall 工具和 allowlist 测试。M5 完成。
 
 现状：模型现在可以 `request_iteration` 修改 `agent_behavior` 插件（插件目录内，
 走快照/回滚），kernel 仍只读。生产仍跑 main 的 M1（2027-01-02 11:22 重启，三条

@@ -113,6 +113,8 @@ struct NodeResponse {
 const CATALOG_PREFIX: &str = "Loaded plugins";
 const NODE_DISCOVERY_NOTE: &str = "The loaded-plugin node catalog is omitted on channel sessions to save context. When you need a plugin node's exact schema, call `get_kernel_status` or `list_nodes` first; the core channel rules below remain in effect.";
 
+const PERSONA_PREVIEW_CHARS: usize = 4000;
+
 const CHANNEL_ON_DEMAND_NOTE: &str = "The current channel's full instructions, policy details, and historical examples are not loaded by default. Call `recall_channel` on demand. Core rules still apply: use the native `respond` tool for a final reply, `suspend` for intentional silence, and channel send nodes through `invoke_plugin` only for extra/progress messages.";
 
 const OUTCOME_SEMANTICS: &str = "Ending a turn with `suspend` and no outbound send is a deliberate silent turn: that is a valid outcome, not a failure. Do not add filler speech just to avoid \"failing\". Only a turn that writes prose and calls no tool at all is the `no_tool_call` failure; that prose never reaches the room. A successful channel send that the runtime treats as terminal closes the turn by itself; do not call `suspend` after it. The native `respond` tool sends a final reply to the current channel and ends the turn; channel send tools remain available for extra messages.";
@@ -126,7 +128,13 @@ fn behavior_suffix(context: &BehaviorContext) -> String {
     if let Some(persona) = &context.persona {
         suffix.push_str("\n\n--- Persona (per-user soul) ---\n\n");
         suffix.push_str(PERSONA_DISCLAIMER);
-        suffix.push_str(persona);
+        if persona.chars().count() > PERSONA_PREVIEW_CHARS {
+            let preview: String = persona.chars().take(PERSONA_PREVIEW_CHARS).collect();
+            suffix.push_str(&preview);
+            suffix.push_str("\n\n[Persona truncated to save context; call `recall_persona` for the full persona and its history.]");
+        } else {
+            suffix.push_str(persona);
+        }
     }
     suffix.push_str("\n\n--- Conduct (hard boundaries) ---\n\n");
     suffix.push_str(CONDUCT_CONTRACT.trim_end());
@@ -181,6 +189,7 @@ const CHANNEL_EXPOSED_TOOLS: &[&str] = &[
     "invoke_plugin",
     "respond",
     "recall_channel",
+    "recall_persona",
     "get_self_check",
     "get_kernel_status",
     "list_plugins",
@@ -495,6 +504,7 @@ mod tests {
         assert!(tools.contains(&"invoke_plugin".to_string()));
         assert!(tools.contains(&"respond".to_string()));
         assert!(tools.contains(&"recall_channel".to_string()));
+        assert!(tools.contains(&"recall_persona".to_string()));
         assert!(tools.contains(&"list_plugins".to_string()));
         assert!(!tools.contains(&"my_team".to_string()));
         assert!(!tools.contains(&"start_task".to_string()));
@@ -537,6 +547,22 @@ mod tests {
         assert!(!suffix.contains("--- Persona (per-user soul) ---"));
         assert!(!suffix.contains("--- Your own failure record ---"));
         assert!(!suffix.contains("--- Plugin-specific instructions ---"));
+    }
+
+    #[test]
+    fn long_personas_are_previewed_and_retrievable() {
+        let long = format!("{}TAIL", "x".repeat(super::PERSONA_PREVIEW_CHARS + 10));
+        let suffix = behavior_suffix(&context(Some(&long), None, &[]));
+        assert!(!suffix.contains("TAIL"), "tail must be retrieved on demand");
+        assert!(suffix.contains("recall_persona"));
+        assert!(suffix.contains(&"x".repeat(100)));
+
+        let short = behavior_suffix(&context(Some("短人格"), None, &[]));
+        assert!(short.contains("短人格"));
+        assert!(
+            !short.contains("recall_persona"),
+            "short identity stays whole"
+        );
     }
 
     #[test]
