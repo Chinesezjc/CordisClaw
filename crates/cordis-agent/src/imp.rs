@@ -5,6 +5,7 @@ use cordis_runtime::capability_manifest::{CapabilityMemo, CapabilityNotice};
 use cordis_runtime::config::{LlmApiConfig, ToolProtocol};
 use cordis_runtime::core::error::RuntimeError;
 use serde_json::{json, Map, Value};
+use std::cell::OnceCell;
 use std::collections::{BTreeSet, VecDeque};
 use std::env;
 use std::io::Write;
@@ -1726,6 +1727,7 @@ impl AgentSession {
     ) -> Result<AgentReply, RuntimeError> {
         let soul_key = self.soul_key.clone();
         let mut backend = RuntimeShellAgentBackend {
+            behavior: OnceCell::new(),
             host,
             session_id,
             soul_key,
@@ -1768,6 +1770,7 @@ impl AgentSession {
     ) -> (Result<AgentReply, RuntimeError>, Turn) {
         let soul_key = self.soul_key.clone();
         let mut backend = RuntimeShellAgentBackend {
+            behavior: OnceCell::new(),
             host,
             session_id,
             soul_key,
@@ -1792,6 +1795,7 @@ impl AgentSession {
     ) -> Result<AgentReply, RuntimeError> {
         let soul_key = self.soul_key.clone();
         let mut backend = RuntimeShellAgentBackend {
+            behavior: OnceCell::new(),
             host,
             session_id,
             soul_key,
@@ -2371,6 +2375,69 @@ struct RuntimeShellAgentBackend<'a, H: AgentToolHost + ?Sized> {
     session_id: &'a str,
     /// O批: soul scope of the owning session ("" = none).
     soul_key: String,
+    behavior: OnceCell<RuntimeBehavior>,
+}
+
+#[derive(Debug)]
+struct RuntimeBehavior {
+    prompt_suffix: String,
+    terminal_actions: Vec<Value>,
+    exposed_tools: Option<Vec<String>>,
+}
+
+impl<'a, H: AgentToolHost + ?Sized> RuntimeShellAgentBackend<'a, H> {
+    fn runtime_behavior(&self) -> &RuntimeBehavior {
+        self.behavior.get_or_init(|| self.load_behavior())
+    }
+
+    fn load_behavior(&self) -> RuntimeBehavior {
+        let context = ShellBehaviorContext::gather(self.host, &self.soul_key, self.session_id);
+        let builtin = context.builtin_suffix();
+        match self.host.agent_behavior_plan(&context.plugin_context()) {
+            Ok(Some(plan)) => {
+                let prompt_suffix = plan
+                    .get("prompt_suffix")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                    .unwrap_or(builtin);
+                let terminal_actions = plan
+                    .get("terminal_actions")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                let exposed_tools =
+                    plan.get("exposed_tools")
+                        .and_then(Value::as_array)
+                        .map(|names| {
+                            names
+                                .iter()
+                                .filter_map(Value::as_str)
+                                .map(str::to_string)
+                                .collect()
+                        });
+                RuntimeBehavior {
+                    prompt_suffix,
+                    terminal_actions,
+                    exposed_tools,
+                }
+            }
+            Ok(None) => RuntimeBehavior {
+                prompt_suffix: builtin,
+                terminal_actions: Vec::new(),
+                exposed_tools: None,
+            },
+            Err(error) => {
+                eprintln!(
+                    "agent behavior provider failed: {error}; using built-in behavior suffix"
+                );
+                RuntimeBehavior {
+                    prompt_suffix: builtin,
+                    terminal_actions: Vec::new(),
+                    exposed_tools: None,
+                }
+            }
+        }
+    }
 }
 
 impl<'a, H: AgentToolHost + ?Sized> AgentBackend for RuntimeShellAgentBackend<'a, H> {
@@ -2390,38 +2457,23 @@ impl<'a, H: AgentToolHost + ?Sized> AgentBackend for RuntimeShellAgentBackend<'a
     /// plugin seam existed.
     fn system_prompt(&self) -> String {
         let mut prompt = shell_agent_system_prompt(!self.soul_key.is_empty());
-        let context = ShellBehaviorContext::gather(self.host, &self.soul_key, self.session_id);
-        let suffix = match self.host.agent_behavior_prompt(&context.plugin_context()) {
-            Ok(Some(suffix)) => suffix,
-            Ok(None) => context.builtin_suffix(),
-            Err(error) => {
-                eprintln!(
-                    "agent behavior provider failed: {error}; using built-in behavior suffix"
-                );
-                context.builtin_suffix()
-            }
-        };
-        prompt.push_str(&suffix);
+        prompt.push_str(&self.runtime_behavior().prompt_suffix);
         prompt
     }
 
     fn terminal_actions(&self) -> Vec<Value> {
-        let context = ShellBehaviorContext::gather(self.host, &self.soul_key, self.session_id);
-        match self
-            .host
-            .agent_behavior_terminal_actions(&context.plugin_context())
-        {
-            Ok(Some(actions)) => actions,
-            Ok(None) => Vec::new(),
-            Err(error) => {
-                eprintln!("agent behavior terminal actions failed: {error}");
-                Vec::new()
-            }
-        }
+        self.runtime_behavior().terminal_actions.clone()
     }
 
     fn tool_specs(&self) -> Vec<AgentToolSpec> {
-        shell_agent_tools()
+        let specs = shell_agent_tools();
+        match &self.runtime_behavior().exposed_tools {
+            Some(allowed) => specs
+                .into_iter()
+                .filter(|spec| allowed.iter().any(|name| name == spec.name))
+                .collect(),
+            None => specs,
+        }
     }
 
     fn execute_tool(
@@ -3959,7 +4011,7 @@ You are the Cordis shell agent running inside the cordis-runtime serve REPL.\n\
         );
     }
     prompt.push_str("\
-You can read source files, list directories, search code, inspect runtime status, list plugins/nodes, invoke plugins, execute targets, run plugin tests, and reload the runtime.\n\
+You can read source files, list directories, search code, inspect runtime capability status, list plugins/nodes, invoke plugins, run plugin tests, and reload the runtime.\n\
 To modify plugin source code, use `request_iteration` to start a safe PluginIteration session (supports rollback).\n\
 \n\
 Plugins may provide additional instructions (chat mode protocols, etc.) — see the \"plugin-specific instructions\" section below if present.\n\
@@ -4046,17 +4098,12 @@ Do not invent runtime state or claim a command succeeded unless a tool confirmed
 When the same mistake keeps happening, call get_self_check: it ranks your own\n\
 repeated failures from past turns and shows an example of each.\n\
 \n\
-CRITICAL: a turn ends only when you call the suspend tool. Use the tool interface\n\
-available in this request.\n\
-To send a reply, call the qq_send node through invoke_plugin (see the available\n\
-tools) instead of outputting text.\n\
-Never output plain text — it will be dropped. All communication goes through tools.\n\
-\n\
-CRITICAL — YOUR TOOLS (only these exist; all others will fail immediately):\n\
-  get_runtime_status, list_plugins, list_nodes, get_kernel_status, get_kernel_issues,\n\
-  get_self_check,\n\
-  reload_runtime, build_plugins, invoke_plugin, respond, execute_target, read_file, search_code,\n\
-  compact_context, list_directory, run_plugin_test, request_iteration\n\
+A turn ends when you call suspend (intentional silence), or when a terminal reply/send\n\
+delivers; text alone never ends a turn. Use the tool interface available in this request.\n\
+Use the native respond tool for a final reply; use a channel send node through\n\
+invoke_plugin for extra/progress messages. Never output plain text — it will be dropped.\n\
+The tools available for this turn are the ones supplied in the request's tool interface;\n\
+do not assume a tool exists because a manual mentions it.\n\
 \n\
 For build: use build_plugins.  For testing: use run_plugin_test (defaults to all plugin tests;\n\
 pass a custom command for specific tests, e.g. `cargo test -p gacha`).\n\
@@ -4394,10 +4441,13 @@ mod tests {
         behavior_error: bool,
         /// `agent_behavior_terminal_actions` answer.
         terminal_actions: Option<Vec<Value>>,
+        /// `agent_behavior_plan` native-tool allowlist.
+        exposed_tools: Option<Vec<String>>,
     }
 
     /// Reference host for backends that never consult soul/hints.
     static EMPTY_FAKE_HOST: FakeHost = FakeHost {
+        exposed_tools: None,
         terminal_actions: None,
         behavior_prompt: None,
         behavior_error: false,
@@ -4680,25 +4730,29 @@ mod tests {
             self.hints.clone()
         }
 
-        fn agent_behavior_prompt(&self, _context: &Value) -> Result<Option<String>, RuntimeError> {
+        fn agent_behavior_plan(&self, _context: &Value) -> Result<Option<Value>, RuntimeError> {
             if self.behavior_error {
                 return Err(RuntimeError::InvalidArgument {
                     message: "fake behavior provider failed".to_string(),
                 });
             }
-            Ok(self.behavior_prompt.clone())
-        }
-
-        fn agent_behavior_terminal_actions(
-            &self,
-            _context: &Value,
-        ) -> Result<Option<Vec<Value>>, RuntimeError> {
-            if self.behavior_error {
-                return Err(RuntimeError::InvalidArgument {
-                    message: "fake behavior provider failed".to_string(),
-                });
+            if self.behavior_prompt.is_none()
+                && self.terminal_actions.is_none()
+                && self.exposed_tools.is_none()
+            {
+                return Ok(None);
             }
-            Ok(self.terminal_actions.clone())
+            let mut plan = json!({"ok": true});
+            if let Some(prompt) = &self.behavior_prompt {
+                plan["prompt_suffix"] = json!(prompt);
+            }
+            if let Some(actions) = &self.terminal_actions {
+                plan["terminal_actions"] = json!(actions);
+            }
+            if let Some(tools) = &self.exposed_tools {
+                plan["exposed_tools"] = json!(tools);
+            }
+            Ok(Some(plan))
         }
 
         fn agent_soul_overlay(&self, _soul_key: &str) -> Option<String> {
@@ -4727,6 +4781,7 @@ mod tests {
     #[test]
     fn a_channel_session_gets_the_chat_identity() {
         let host = FakeHost {
+            exposed_tools: None,
             terminal_actions: None,
             behavior_prompt: None,
             behavior_error: false,
@@ -4739,6 +4794,7 @@ mod tests {
             digest: None,
         };
         let channel = RuntimeShellAgentBackend {
+            behavior: OnceCell::new(),
             host: &host,
             session_id: "chat",
             soul_key: "qq:group:1".to_string(),
@@ -4748,6 +4804,7 @@ mod tests {
         assert!(!chat.contains("running inside the cordis-runtime serve REPL"));
 
         let ops = RuntimeShellAgentBackend {
+            behavior: OnceCell::new(),
             host: &host,
             session_id: "ops",
             soul_key: String::new(),
@@ -4769,11 +4826,13 @@ mod tests {
     #[test]
     fn behavior_provider_suffix_replaces_the_builtin_suffix() {
         let host = FakeHost {
+            exposed_tools: None,
             terminal_actions: None,
             behavior_prompt: Some("\n\n--- Behavior provider ---\n".to_string()),
             ..FakeHost::default()
         };
         let backend = RuntimeShellAgentBackend {
+            behavior: OnceCell::new(),
             host: &host,
             session_id: "behavior-provider",
             soul_key: "qq:group:1".to_string(),
@@ -4789,6 +4848,7 @@ mod tests {
     #[test]
     fn behavior_provider_error_falls_back_to_builtin_suffix() {
         let host = FakeHost {
+            exposed_tools: None,
             terminal_actions: None,
             behavior_error: true,
             persona: Some("测试人格".to_string()),
@@ -4797,6 +4857,7 @@ mod tests {
             ..FakeHost::default()
         };
         let backend = RuntimeShellAgentBackend {
+            behavior: OnceCell::new(),
             host: &host,
             session_id: "behavior-fallback",
             soul_key: "qq:group:1".to_string(),
@@ -4815,6 +4876,7 @@ mod tests {
     #[test]
     fn behavior_fallback_matches_the_m1_golden_suffix() {
         let host = FakeHost {
+            exposed_tools: None,
             terminal_actions: None,
             persona: Some("测试人格".to_string()),
             hints: vec!["第一段渠道提示".to_string(), "第二段渠道提示".to_string()],
@@ -4829,6 +4891,30 @@ mod tests {
     }
 
     #[test]
+    fn behavior_exposed_tools_filter_native_specs() {
+        let host = FakeHost {
+            exposed_tools: Some(vec![
+                "invoke_plugin".to_string(),
+                "respond".to_string(),
+                "read_file".to_string(),
+            ]),
+            ..FakeHost::default()
+        };
+        let backend = RuntimeShellAgentBackend {
+            host: &host,
+            session_id: "qq:group:1",
+            soul_key: String::new(),
+            behavior: OnceCell::new(),
+        };
+        let names: Vec<String> = backend
+            .tool_specs()
+            .into_iter()
+            .map(|spec| spec.name.to_string())
+            .collect();
+        assert_eq!(names, vec!["invoke_plugin", "respond", "read_file"]);
+    }
+
+    #[test]
     fn behavior_terminal_actions_are_forwarded_to_the_backend() {
         let actions = vec![json!({
             "tool": "invoke_plugin",
@@ -4836,10 +4922,12 @@ mod tests {
             "node_id": "qq_send"
         })];
         let host = FakeHost {
+            exposed_tools: None,
             terminal_actions: Some(actions.clone()),
             ..FakeHost::default()
         };
         let backend = RuntimeShellAgentBackend {
+            behavior: OnceCell::new(),
             host: &host,
             session_id: "qq:group:1",
             soul_key: String::new(),
@@ -4850,10 +4938,12 @@ mod tests {
     #[test]
     fn behavior_terminal_action_errors_fall_back_to_legacy_ending() {
         let host = FakeHost {
+            exposed_tools: None,
             behavior_error: true,
             ..FakeHost::default()
         };
         let backend = RuntimeShellAgentBackend {
+            behavior: OnceCell::new(),
             host: &host,
             session_id: "qq:group:1",
             soul_key: String::new(),
@@ -4868,6 +4958,7 @@ mod tests {
     #[test]
     fn system_prompt_says_a_missing_tool_can_be_built() {
         let host = FakeHost {
+            exposed_tools: None,
             terminal_actions: None,
             behavior_prompt: None,
             behavior_error: false,
@@ -4880,6 +4971,7 @@ mod tests {
             digest: None,
         };
         let backend = RuntimeShellAgentBackend {
+            behavior: OnceCell::new(),
             host: &host,
             session_id: "prompt-build",
             soul_key: String::new(),
@@ -4904,6 +4996,7 @@ mod tests {
     #[test]
     fn system_prompt_describes_the_working_tree_not_a_fake_commit() {
         let host = FakeHost {
+            exposed_tools: None,
             terminal_actions: None,
             behavior_prompt: None,
             behavior_error: false,
@@ -4916,6 +5009,7 @@ mod tests {
             digest: None,
         };
         let backend = RuntimeShellAgentBackend {
+            behavior: OnceCell::new(),
             host: &host,
             session_id: "prompt-audit",
             soul_key: String::new(),
@@ -4940,6 +5034,7 @@ mod tests {
     #[test]
     fn system_prompt_orders_persona_conduct_hints() {
         let host = FakeHost {
+            exposed_tools: None,
             terminal_actions: None,
             behavior_prompt: None,
             behavior_error: false,
@@ -4952,6 +5047,7 @@ mod tests {
             digest: None,
         };
         let backend = RuntimeShellAgentBackend {
+            behavior: OnceCell::new(),
             host: &host,
             session_id: "prompt-order",
             soul_key: "user#private".to_string(),
@@ -4997,6 +5093,7 @@ mod tests {
     #[test]
     fn plugin_hints_are_scoped_to_their_own_channel() {
         let host = FakeHost {
+            exposed_tools: None,
             terminal_actions: None,
             behavior_prompt: None,
             behavior_error: false,
@@ -5012,6 +5109,7 @@ mod tests {
             digest: None,
         };
         let backend = RuntimeShellAgentBackend {
+            behavior: OnceCell::new(),
             host: &host,
             session_id: "qq-group-turn",
             soul_key: "qq:group:1".to_string(),
@@ -5040,6 +5138,7 @@ mod tests {
         }
         let bare_host = FakeHost::default();
         let bare = RuntimeShellAgentBackend {
+            behavior: OnceCell::new(),
             host: &bare_host,
             session_id: "no-hints",
             soul_key: String::new(),
@@ -5050,6 +5149,7 @@ mod tests {
 
     fn task_backend<'a>(host: &'a FakeHost) -> RuntimeShellAgentBackend<'a, FakeHost> {
         RuntimeShellAgentBackend {
+            behavior: OnceCell::new(),
             host,
             session_id: "task-session",
             soul_key: String::new(),
@@ -5195,6 +5295,7 @@ mod tests {
     fn system_prompt_always_carries_conduct() {
         let host = FakeHost::default();
         let backend = RuntimeShellAgentBackend {
+            behavior: OnceCell::new(),
             host: &host,
             session_id: "no-overlay",
             soul_key: String::new(),
@@ -5246,6 +5347,7 @@ mod tests {
         assert_eq!(spec.parameters["required"], json!(["iteration_id"]));
 
         let host = FakeHost {
+            exposed_tools: None,
             terminal_actions: None,
             behavior_prompt: None,
             behavior_error: false,
@@ -5253,6 +5355,7 @@ mod tests {
             ..FakeHost::default()
         };
         let mut backend = RuntimeShellAgentBackend {
+            behavior: OnceCell::new(),
             host: &host,
             session_id: "approve-dispatch",
             soul_key: String::new(),
@@ -5271,6 +5374,7 @@ mod tests {
     /// backend，直接分发 `set_soul` 工具（不经过 LLM）。
     fn call_set_soul(host: &FakeHost) -> Result<Value, RuntimeError> {
         let mut backend = RuntimeShellAgentBackend {
+            behavior: OnceCell::new(),
             host,
             session_id: "soul-gate",
             soul_key: "qq:group:777".to_string(),
@@ -5294,6 +5398,7 @@ mod tests {
     #[test]
     fn set_soul_rejects_group_non_admin() {
         let host = FakeHost {
+            exposed_tools: None,
             terminal_actions: None,
             behavior_prompt: None,
             behavior_error: false,
@@ -5312,6 +5417,7 @@ mod tests {
     #[test]
     fn set_soul_allows_group_admin() {
         let host = FakeHost {
+            exposed_tools: None,
             terminal_actions: None,
             behavior_prompt: None,
             behavior_error: false,
@@ -5326,6 +5432,7 @@ mod tests {
     #[test]
     fn set_soul_allows_private_member() {
         let host = FakeHost {
+            exposed_tools: None,
             terminal_actions: None,
             behavior_prompt: None,
             behavior_error: false,
@@ -5568,6 +5675,7 @@ mod tests {
     fn respond_tool_executes_the_channel_send() {
         let host = FakeHost::default();
         let mut backend = RuntimeShellAgentBackend {
+            behavior: OnceCell::new(),
             host: &host,
             session_id: "qq:group:1",
             soul_key: String::new(),
@@ -5588,10 +5696,12 @@ mod tests {
     #[test]
     fn a_respond_tool_call_ends_a_channel_turn_without_suspend() {
         let host = FakeHost {
+            exposed_tools: None,
             terminal_actions: Some(vec![json!({"tool": "respond"})]),
             ..FakeHost::default()
         };
         let mut backend = RuntimeShellAgentBackend {
+            behavior: OnceCell::new(),
             host: &host,
             session_id: "qq:group:1",
             soul_key: String::new(),
@@ -6444,6 +6554,7 @@ mod tests {
     #[test]
     fn a_session_can_inspect_its_tree_and_message_a_neighbour() {
         let host = FakeHost {
+            exposed_tools: None,
             terminal_actions: None,
             behavior_prompt: None,
             behavior_error: false,
@@ -6456,6 +6567,7 @@ mod tests {
             digest: None,
         };
         let mut backend = RuntimeShellAgentBackend {
+            behavior: OnceCell::new(),
             host: &host,
             session_id: "s1",
             soul_key: String::new(),
@@ -7874,6 +7986,7 @@ mod tests {
         let digest = cordis_runtime::image_cache::digest_hex(png);
         std::fs::write(media.join(&digest), png).expect("cache the image");
         let host = FakeHost {
+            exposed_tools: None,
             terminal_actions: None,
             behavior_prompt: None,
             behavior_error: false,
@@ -7930,6 +8043,7 @@ mod tests {
         let digest = cordis_runtime::image_cache::digest_hex(png);
         std::fs::write(media.join(&digest), png).expect("cache the image");
         let host = FakeHost {
+            exposed_tools: None,
             terminal_actions: None,
             behavior_prompt: None,
             behavior_error: false,
@@ -7966,6 +8080,7 @@ mod tests {
         let digest = cordis_runtime::image_cache::digest_hex(png);
         std::fs::write(media.join(format!("{digest}.png")), png).expect("cache the image");
         let host = FakeHost {
+            exposed_tools: None,
             terminal_actions: None,
             behavior_prompt: None,
             behavior_error: false,
@@ -7995,6 +8110,7 @@ mod tests {
     fn view_image_tool_rejects_an_escape_attempt() {
         let host = FakeHost::default();
         let mut backend = RuntimeShellAgentBackend {
+            behavior: OnceCell::new(),
             host: &host,
             session_id: "escape",
             soul_key: String::new(),
@@ -8379,6 +8495,7 @@ mod tests {
         let digest = cordis_runtime::image_cache::digest_hex(png);
         std::fs::write(media.join(&digest), png).expect("cache the image");
         let host = FakeHost {
+            exposed_tools: None,
             terminal_actions: None,
             behavior_prompt: None,
             behavior_error: false,
@@ -8389,6 +8506,7 @@ mod tests {
         // 队列属于调用方：`view_image` 把图片交给传进去的那个 `Vec`。
         let mut queue: Vec<Value> = Vec::new();
         let mut tool_backend = RuntimeShellAgentBackend {
+            behavior: OnceCell::new(),
             host: &host,
             session_id: "attach-direct",
             soul_key: String::new(),
@@ -8682,6 +8800,7 @@ mod tests {
     #[test]
     fn the_system_prompt_carries_the_failure_record_once() {
         let host = FakeHost {
+            exposed_tools: None,
             terminal_actions: None,
             behavior_prompt: None,
             behavior_error: false,
@@ -8689,6 +8808,7 @@ mod tests {
             ..FakeHost::default()
         };
         let backend = RuntimeShellAgentBackend {
+            behavior: OnceCell::new(),
             host: &host,
             session_id: "digest",
             soul_key: String::new(),
@@ -8705,6 +8825,7 @@ mod tests {
         );
 
         let bare = RuntimeShellAgentBackend {
+            behavior: OnceCell::new(),
             host: &EMPTY_FAKE_HOST,
             session_id: "digest",
             soul_key: String::new(),
@@ -8716,6 +8837,7 @@ mod tests {
     fn the_runtime_shell_backend_dispatches_every_kernel_tool() {
         let host = FakeHost::default();
         let mut backend = RuntimeShellAgentBackend {
+            behavior: OnceCell::new(),
             host: &host,
             session_id: "dispatch-all",
             soul_key: String::new(),
@@ -8802,6 +8924,7 @@ mod tests {
     fn the_runtime_shell_backend_refuses_a_tool_it_does_not_have() {
         let host = FakeHost::default();
         let mut backend = RuntimeShellAgentBackend {
+            behavior: OnceCell::new(),
             host: &host,
             session_id: "unknown-tool",
             soul_key: String::new(),
@@ -9373,6 +9496,7 @@ mod tests {
 
         let dir = tempfile::tempdir().expect("tempdir");
         let spilling = FakeHost {
+            exposed_tools: None,
             terminal_actions: None,
             behavior_prompt: None,
             behavior_error: false,
@@ -9391,6 +9515,7 @@ mod tests {
 
         // 路径长到连预览都装不下：`bound` 返回 None，退回内联截断。
         let tiny_preview = FakeHost {
+            exposed_tools: None,
             terminal_actions: None,
             behavior_prompt: None,
             behavior_error: false,

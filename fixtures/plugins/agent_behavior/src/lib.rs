@@ -105,6 +105,8 @@ struct NodeResponse {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     terminal_actions: Vec<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    exposed_tools: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
 }
 
@@ -175,6 +177,41 @@ fn behavior_suffix(context: &BehaviorContext) -> String {
     suffix
 }
 
+const CHANNEL_EXPOSED_TOOLS: &[&str] = &[
+    "invoke_plugin",
+    "respond",
+    "get_self_check",
+    "get_kernel_status",
+    "list_plugins",
+    "list_nodes",
+    "read_file",
+    "list_directory",
+    "search_code",
+    "run_command",
+    "view_image",
+    "compact_context",
+    "set_soul",
+    "request_iteration",
+    "build_plugins",
+    "run_plugin_test",
+    "reload_runtime",
+    "create_plugin",
+    "approve_iteration",
+];
+
+fn exposed_tools(context: &BehaviorContext) -> Option<Vec<String>> {
+    if context.session_id.starts_with("qq:") || context.session_id.starts_with("feishu:") {
+        Some(
+            CHANNEL_EXPOSED_TOOLS
+                .iter()
+                .map(|name| (*name).to_string())
+                .collect(),
+        )
+    } else {
+        None
+    }
+}
+
 fn terminal_actions(context: &BehaviorContext) -> Vec<serde_json::Value> {
     if context.session_id.starts_with("qq:") {
         vec![
@@ -198,6 +235,7 @@ fn handle(request: &NodeRequest) -> Result<NodeResponse, String> {
             ok: true,
             prompt_suffix: Some(behavior_suffix(&request.context)),
             terminal_actions: terminal_actions(&request.context),
+            exposed_tools: exposed_tools(&request.context),
             error: None,
         }),
         node_id => Err(format!("unknown node_id: {node_id}")),
@@ -212,6 +250,7 @@ fn api_handle(request: PluginRequest) -> PluginResponse {
                 ok: false,
                 prompt_suffix: None,
                 terminal_actions: Vec::new(),
+                exposed_tools: None,
                 error: Some(error),
             },
         },
@@ -219,6 +258,7 @@ fn api_handle(request: PluginRequest) -> PluginResponse {
             ok: false,
             prompt_suffix: None,
             terminal_actions: Vec::new(),
+            exposed_tools: None,
             error: Some(format!("agent_behavior plugin: {error}")),
         },
     };
@@ -267,6 +307,7 @@ fn docs_value() -> cordis_plugin_sdk::PluginDocs {
                     "ok": {"type": "boolean"},
                     "prompt_suffix": {"type": "string"},
                     "terminal_actions": {"type": "array", "items": {"type": "object"}},
+                    "exposed_tools": {"type": "array", "items": {"type": "string"}},
                     "error": {"type": "string"}
                 }
             }),
@@ -439,6 +480,39 @@ mod tests {
         assert!(suffix.contains("Loaded plugins"));
         assert!(suffix.contains("git_status"));
         assert!(!suffix.contains("--- Node discovery ---"));
+    }
+
+    #[test]
+    fn channel_sessions_expose_a_smaller_native_tool_set() {
+        let qq = handle(&NodeRequest {
+            node_id: "agent_behavior".to_string(),
+            context: context_for_session("qq:group:1", None, None, &[]),
+        })
+        .expect("qq");
+        let tools = qq.exposed_tools.expect("channel allowlist");
+        assert!(tools.contains(&"invoke_plugin".to_string()));
+        assert!(tools.contains(&"respond".to_string()));
+        assert!(tools.contains(&"list_plugins".to_string()));
+        assert!(!tools.contains(&"my_team".to_string()));
+        assert!(!tools.contains(&"start_task".to_string()));
+        assert!(!tools.contains(&"get_task".to_string()));
+
+        let feishu = handle(&NodeRequest {
+            node_id: "agent_behavior".to_string(),
+            context: context_for_session("feishu:chat:1", None, None, &[]),
+        })
+        .expect("feishu");
+        assert!(feishu
+            .exposed_tools
+            .expect("feishu allowlist")
+            .contains(&"respond".to_string()));
+
+        let shell = handle(&NodeRequest {
+            node_id: "agent_behavior".to_string(),
+            context: context_for_session("", None, None, &[]),
+        })
+        .expect("shell");
+        assert!(shell.exposed_tools.is_none());
     }
 
     /// The M3 golden suffix includes the outcome semantics.
