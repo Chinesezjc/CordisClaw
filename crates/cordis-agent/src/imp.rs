@@ -4760,27 +4760,6 @@ mod tests {
             self.hints.clone()
         }
 
-        fn agent_behavior_prompt(&self, _context: &Value) -> Result<Option<String>, RuntimeError> {
-            if self.behavior_error {
-                return Err(RuntimeError::InvalidArgument {
-                    message: "fake behavior provider failed".to_string(),
-                });
-            }
-            Ok(self.behavior_prompt.clone())
-        }
-
-        fn agent_behavior_terminal_actions(
-            &self,
-            _context: &Value,
-        ) -> Result<Option<Vec<Value>>, RuntimeError> {
-            if self.behavior_error {
-                return Err(RuntimeError::InvalidArgument {
-                    message: "fake behavior provider failed".to_string(),
-                });
-            }
-            Ok(self.terminal_actions.clone())
-        }
-
         fn agent_behavior_plan(&self, _context: &Value) -> Result<Option<Value>, RuntimeError> {
             if self.behavior_error {
                 return Err(RuntimeError::InvalidArgument {
