@@ -4670,8 +4670,9 @@ mod tests {
         assert!(prompt.contains("HINT-MARK"));
     }
 
-    /// The built-in fallback and the behavior plugin share one golden suffix at
-    /// the M1 seam. If either side drifts, its own test fails.
+    /// The built-in fallback stays pinned to the M1 suffix. After M2 the
+    /// behavior plugin intentionally adds its own outcome rule; its tests pin
+    /// the new plugin behavior independently.
     #[test]
     fn behavior_fallback_matches_the_m1_golden_suffix() {
         let host = FakeHost {

@@ -3589,10 +3589,14 @@ kernel 只保留安全/权限、工具执行、回合循环、会话和 provider
   非法请求；host 用 shared host 实际加载 `agent_behavior` 验证；新增
   `agent_behavior` 测试和接口文档。`agent_behavior` 的 `docs/agent/interfaces.json`
   由工件构建生成。
-- [ ] **M2 回合结果分类**：先把“主动沉默”和写了正文却没发送/空回复/reasoning-only
-  区分开，kernel 的 inbox/selfcheck 改用 behavior 插件结论；先审计模型控诉的
-  “沉默也算失败”是否真的成立（`selfcheck::NoToolCall` 指正文没调工具，CLI 的
-  `turn produced no tool call → silent` 是日志；suspend 不一定被记为失败）。
+- [x] **M2 审计 + 显式语义**：审计确认 `selfcheck` 已跳过所有带 `tools` 的 assistant
+  回合（包括只调 `suspend` 的回合），`NoToolCall` 只覆盖“写了正文但没调工具”的
+  回合；CLI 的 no-outbound-send 日志不是失败统计。因此模型控诉的“主动沉默被算作
+  失败”不成立，本次不新增分类器。新增 suspend-only selfcheck 回归测试。behavior
+  插件新增 `--- Outcome semantics ---`：`suspend` 且无 outbound send 是合法静默，
+  text-only 无工具才是 `no_tool_call`；插件 golden 单独更新，kernel fallback 仍
+  固定 M1。CLI 日志改为 `turn ended without an outbound send → silent`，避免把
+  静默和失败统计混在一起读。
 - [ ] **M3 reply/silent 原子终结**：behavior 插件声明终端动作，kernel 执行当前渠道
   发送并结束；不再要求模型先 `qq_send` 再 `suspend`。
 - [ ] **M4 工具分层暴露**：插件只暴露当前回合需要的工具子集，kernel 强制执行；

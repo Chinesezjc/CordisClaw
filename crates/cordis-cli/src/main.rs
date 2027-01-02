@@ -1397,7 +1397,7 @@ fn run_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                                 );
                             } else if sent.is_empty() {
                                 eprintln!(
-                                    "inbox: [{session_key}] turn produced no tool call → silent"
+                                    "inbox: [{session_key}] turn ended without an outbound send → silent"
                                 );
                             } else {
                                 eprintln!(
