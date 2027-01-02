@@ -272,6 +272,10 @@ pub type ShellAgentReply = AgentReply;
 /// this name appears among the calls, so text-only output keeps the turn alive.
 pub const AGENT_TOOL_END_TURN: &str = "suspend";
 
+/// The native final-reply tool. It sends to the current channel and closes the
+/// turn; channel-specific send nodes remain available for extra messages.
+pub const AGENT_TOOL_RESPOND: &str = "respond";
+
 /// Plugin-iteration sessions end when the agent records its summary: the
 /// prompt promises "it ends the session immediately", and the promotion
 /// pipeline reads that summary. Without this the loop kept asking for another
@@ -2436,6 +2440,13 @@ impl<'a, H: AgentToolHost + ?Sized> AgentBackend for RuntimeShellAgentBackend<'a
                 self.host
                     .agent_send_to_session(self.session_id, &args.target, &args.message)
             }
+            AGENT_TOOL_RESPOND => {
+                let args = parse_tool_value_arguments::<RespondArgs>(arguments, name)?;
+                let (plugin, node, payload) =
+                    channel_reply_route(self.session_id, &args.message, args.reply_to.as_deref())?;
+                self.host
+                    .agent_invoke_plugin(self.session_id, &plugin, &node, payload)
+            }
             AGENT_TOOL_GET_RUNTIME_STATUS => {
                 parse_tool_value_arguments::<EmptyArgs>(arguments, name)?;
                 self.host.agent_runtime_status()
@@ -3339,6 +3350,44 @@ struct SendToSessionArgs {
     message: String,
 }
 
+/// Arguments for `respond`.
+#[derive(serde::Deserialize)]
+struct RespondArgs {
+    message: String,
+    #[serde(default)]
+    reply_to: Option<String>,
+}
+
+/// Map a session id to the channel send node and payload for `respond`.
+fn channel_reply_route(
+    session_id: &str,
+    message: &str,
+    reply_to: Option<&str>,
+) -> Result<(String, String, Value), RuntimeError> {
+    let (plugin, node, target) = if let Some(target) = session_id.strip_prefix("qq:") {
+        ("qq", "qq_send", target.to_string())
+    } else if let Some(rest) = session_id.strip_prefix("feishu:chat:") {
+        ("feishu", "feishu_send", format!("chat:{rest}"))
+    } else if let Some(rest) = session_id.strip_prefix("feishu:user:") {
+        ("feishu", "feishu_send", format!("user:{rest}"))
+    } else {
+        return Err(RuntimeError::InvalidArgument {
+            message: format!(
+                "respond is not available for session {session_id}: no channel target"
+            ),
+        });
+    };
+    let mut payload = json!({
+        "node_id": node,
+        "target": target,
+        "message": message,
+    });
+    if let Some(reply_to) = reply_to {
+        payload["reply_to"] = json!(reply_to);
+    }
+    Ok((plugin.to_string(), node.to_string(), payload))
+}
+
 /// Arguments for `start_task`: `node_fqn`, or `plugin_path` + `node_id`.
 #[derive(serde::Deserialize)]
 struct StartTaskArgs {
@@ -3534,6 +3583,20 @@ fn shell_agent_tools() -> Vec<AgentToolSpec> {
                     }
                 },
                 "required": ["plugin_path", "node_id", "payload_json"],
+                "additionalProperties": false,
+            }),
+        },
+        AgentToolSpec {
+            name: AGENT_TOOL_RESPOND,
+            description: "Send the final reply to the current channel and end the turn. Use this for a normal reply; use suspend to stay silent. Use qq_send/feishu_send only for extra or progress messages.",
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "description": "Optional; the Feishu envelope may carry action=respond." },
+                    "message": { "type": "string" },
+                    "reply_to": { "type": "string" }
+                },
+                "required": ["message"],
                 "additionalProperties": false,
             }),
         },
@@ -3983,7 +4046,7 @@ Never output plain text — it will be dropped. All communication goes through t
 CRITICAL — YOUR TOOLS (only these exist; all others will fail immediately):\n\
   get_runtime_status, list_plugins, list_nodes, get_kernel_status, get_kernel_issues,\n\
   get_self_check,\n\
-  reload_runtime, build_plugins, invoke_plugin, execute_target, read_file, search_code,\n\
+  reload_runtime, build_plugins, invoke_plugin, respond, execute_target, read_file, search_code,\n\
   compact_context, list_directory, run_plugin_test, request_iteration\n\
 \n\
 For build: use build_plugins.  For testing: use run_plugin_test (defaults to all plugin tests;\n\
@@ -5450,6 +5513,104 @@ mod tests {
             }],
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn terminal_action_matches_the_native_respond_tool() {
+        let action = json!({"tool": "respond"});
+        assert!(terminal_action_matches(
+            &action,
+            "respond",
+            &json!({"message": "hi"})
+        ));
+        assert!(!terminal_action_matches(
+            &action,
+            "invoke_plugin",
+            &json!({"plugin_path": "qq", "node_id": "qq_send"})
+        ));
+    }
+
+    #[test]
+    fn response_routes_map_sessions_to_channel_sends() {
+        let (plugin, node, payload) =
+            channel_reply_route("qq:group:975594881", "hi", Some("m1")).expect("qq");
+        assert_eq!(plugin, "qq");
+        assert_eq!(node, "qq_send");
+        assert_eq!(payload["target"], "group:975594881");
+        assert_eq!(payload["message"], "hi");
+        assert_eq!(payload["reply_to"], "m1");
+
+        let (plugin, node, payload) =
+            channel_reply_route("feishu:chat:oc_5", "hi", None).expect("feishu chat");
+        assert_eq!(plugin, "feishu");
+        assert_eq!(node, "feishu_send");
+        assert_eq!(payload["target"], "chat:oc_5");
+        assert!(payload.get("reply_to").is_none());
+
+        let (_, _, payload) =
+            channel_reply_route("feishu:user:ou_7", "hi", None).expect("feishu user");
+        assert_eq!(payload["target"], "user:ou_7");
+
+        let err = channel_reply_route("ops:1", "hi", None).expect_err("unsupported session");
+        assert!(err.to_string().contains("no channel target"), "{err}");
+    }
+
+    #[test]
+    fn respond_tool_executes_the_channel_send() {
+        let host = FakeHost::default();
+        let mut backend = RuntimeShellAgentBackend {
+            host: &host,
+            session_id: "qq:group:1",
+            soul_key: String::new(),
+        };
+        let output = backend
+            .execute_tool(
+                AGENT_TOOL_RESPOND,
+                json!({"message": "hi", "action": "respond"}),
+                &mut Vec::new(),
+            )
+            .expect("respond");
+        assert_eq!(output["plugin_path"], "qq");
+        assert_eq!(output["node_id"], "qq_send");
+        assert_eq!(output["payload"]["message"], "hi");
+        assert_eq!(output["payload"]["target"], "group:1");
+    }
+
+    #[test]
+    fn a_respond_tool_call_ends_a_channel_turn_without_suspend() {
+        let host = FakeHost {
+            terminal_actions: Some(vec![json!({"tool": "respond"})]),
+            ..FakeHost::default()
+        };
+        let mut backend = RuntimeShellAgentBackend {
+            host: &host,
+            session_id: "qq:group:1",
+            soul_key: String::new(),
+        };
+        let provider = FakeLlmProvider::new(vec![cordis_plugin_sdk::llm::LlmMessage {
+            tool_calls: vec![cordis_plugin_sdk::llm::LlmToolCall {
+                id: "call_respond".to_string(),
+                call_type: "function".to_string(),
+                function: cordis_plugin_sdk::llm::LlmToolFunction {
+                    name: AGENT_TOOL_RESPOND.to_string(),
+                    arguments: json!({"message": "hi"}).to_string(),
+                },
+            }],
+            ..Default::default()
+        }]);
+        let mut session =
+            AgentSession::new(LlmApiConfig::default(), "test").expect("build session");
+        session.set_require_end_tool(true);
+        let reply = session
+            .respond_with_provider(&mut backend, "hello", &provider, None)
+            .expect("agent reply");
+        assert_eq!(reply.tool_events.len(), 1);
+        assert_eq!(reply.tool_events[0].name, AGENT_TOOL_RESPOND);
+        assert_eq!(
+            provider.seen_bodies.lock().expect("bodies").len(),
+            1,
+            "native respond must close the turn"
+        );
     }
 
     #[test]

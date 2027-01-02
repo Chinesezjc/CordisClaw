@@ -3604,9 +3604,12 @@ kernel 只保留安全/权限、工具执行、回合循环、会话和 provider
   terminal-action 匹配/成功/失败测试；outcome semantics 增加“终端发送由 runtime
   收尾，不要再调 suspend”的说明。Feishu 和“进度消息不算终结”的独立 respond 协议
   仍未做，见 M3b。
-- [ ] **M3b Feishu / 完整 respond-silent 协议**：把 Feishu 的最终回复也纳入
-  terminal actions，并把“进度发送”和“最终回复”拆成两个动作/工具；模型不再需要
-  猜测哪个 send 是终结。
+- [x] **M3b 原生 respond + Feishu 终结**：新增 kernel 原生 `respond` 工具，按
+  session id（`qq:` / `feishu:chat:` / `feishu:user:`）路由到对应渠道 send node，
+  成功后由 terminal action 收尾；`respond` 是 QQ/Feishu 的最终回复入口，Feishu 的
+  `feishu_send` 保留为进度/额外消息。behavior prompt 说明终端回复由 runtime 收尾，
+  CLI outbox/history 识别 respond。QQ 旧的 `qq_send` terminal 仍保留兼容；把 QQ
+  也完全迁到 respond/进度分离留给 M3c。新增 route/execute/terminal/CLI 测试。
 - [x] **M4a 节点目录按需**：`agent_behavior` 在 `qq:`/`feishu:` 会话里不再把 host
   的首段全量 node catalog 灌进 suffix，改为一段 `Node discovery` 提示（需要节点
   schema 时调 `get_kernel_status`/`list_nodes`）；shell 会话仍保留目录。单元测试覆盖

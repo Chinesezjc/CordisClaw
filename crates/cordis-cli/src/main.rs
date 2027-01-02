@@ -390,7 +390,9 @@ fn outbound_replies(tool_events: &[AgentToolEvent]) -> Vec<String> {
         // A rejected call sent nothing: counting it said "sent 2 messages" for
         // one delivery, and the duplicate landed in history as if the bot had
         // said it twice.
-        .filter(|event| event.name == "invoke_plugin" && event.delivered())
+        .filter(|event| {
+            matches!(event.name.as_str(), "invoke_plugin" | "respond") && event.delivered()
+        })
         .filter_map(|event| {
             event
                 .arguments
@@ -4100,6 +4102,18 @@ mod inbox_framing_tests {
             },
         ];
         assert_eq!(outbound_replies(&events), vec!["群我就不进了".to_string()]);
+    }
+
+    #[test]
+    fn a_native_respond_event_is_a_reply() {
+        let events = vec![AgentToolEvent {
+            name: "respond".to_string(),
+            arguments: json!({"message": "走了"}),
+            ok: true,
+            output: Some(json!({"ok": true})),
+            error: None,
+        }];
+        assert_eq!(outbound_replies(&events), vec!["走了".to_string()]);
     }
 
     /// The call succeeded but the plugin reported that nothing left the box.

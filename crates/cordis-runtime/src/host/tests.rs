@@ -407,11 +407,14 @@ fn shared_host_declares_the_qq_terminal_send_action() {
         .expect("behavior plugin present");
     assert_eq!(
         actions,
-        vec![serde_json::json!({
-            "tool": "invoke_plugin",
-            "plugin_path": "qq",
-            "node_id": "qq_send"
-        })]
+        vec![
+            serde_json::json!({
+                "tool": "invoke_plugin",
+                "plugin_path": "qq",
+                "node_id": "qq_send"
+            }),
+            serde_json::json!({"tool": "respond"}),
+        ]
     );
 
     let feishu = serde_json::json!({
@@ -421,9 +424,9 @@ fn shared_host_declares_the_qq_terminal_send_action() {
         "plugin_hints": [],
     });
     let actions = crate::agent_api::AgentToolHost::agent_behavior_terminal_actions(host, &feishu)
-        .expect("non-qq session")
+        .expect("feishu session")
         .expect("behavior plugin present");
-    assert!(actions.is_empty());
+    assert_eq!(actions, vec![serde_json::json!({"tool": "respond"})]);
 }
 
 /// The fixed behavior plugin is loaded by the fixture host: the trait path

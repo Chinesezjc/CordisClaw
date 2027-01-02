@@ -27,11 +27,14 @@ model's misreading rather than changing failure accounting.
 
 ## Terminal actions
 
-For `qq:` sessions the plugin also declares the terminal send action
-(`invoke_plugin` → `qq` → `qq_send`). The kernel closes a turn after that send
-delivers, so a normal reply no longer needs a second `suspend` call. A failed
-send does not close the turn. Feishu and a separate progress-message protocol
-are still pending.
+For `qq:` sessions the plugin declares both the legacy terminal send action
+(`invoke_plugin` → `qq` → `qq_send`) and the native final-reply tool `respond`;
+for `feishu:` sessions it declares `respond`. The kernel closes a turn after a
+delivered terminal action, so a normal reply no longer needs a second `suspend`
+call. A failed send does not close the turn. The native `respond` tool is the
+final-reply entry point; channel send tools remain for extra/progress messages.
+QQ's old `qq_send` terminal stays for compatibility until the QQ prompt is fully
+migrated.
 
 ## Node discovery
 

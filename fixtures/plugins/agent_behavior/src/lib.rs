@@ -103,7 +103,7 @@ struct NodeResponse {
 const CATALOG_PREFIX: &str = "Loaded plugins";
 const NODE_DISCOVERY_NOTE: &str = "The loaded-plugin node catalog is omitted on channel sessions to save context. When you need a plugin node's exact schema, call `get_kernel_status` or `list_nodes` first; the channel instructions below remain in effect.";
 
-const OUTCOME_SEMANTICS: &str = "Ending a turn with `suspend` and no outbound send is a deliberate silent turn: that is a valid outcome, not a failure. Do not add filler speech just to avoid \"failing\". Only a turn that writes prose and calls no tool at all is the `no_tool_call` failure; that prose never reaches the room. A successful channel send that the runtime treats as terminal closes the turn by itself; do not call `suspend` after it.";
+const OUTCOME_SEMANTICS: &str = "Ending a turn with `suspend` and no outbound send is a deliberate silent turn: that is a valid outcome, not a failure. Do not add filler speech just to avoid \"failing\". Only a turn that writes prose and calls no tool at all is the `no_tool_call` failure; that prose never reaches the room. A successful channel send that the runtime treats as terminal closes the turn by itself; do not call `suspend` after it. The native `respond` tool sends a final reply to the current channel and ends the turn; channel send tools remain available for extra messages.";
 
 fn behavior_suffix(context: &BehaviorContext) -> String {
     let mut suffix = String::new();
@@ -146,11 +146,16 @@ fn behavior_suffix(context: &BehaviorContext) -> String {
 
 fn terminal_actions(context: &BehaviorContext) -> Vec<serde_json::Value> {
     if context.session_id.starts_with("qq:") {
-        vec![json!({
-            "tool": "invoke_plugin",
-            "plugin_path": "qq",
-            "node_id": "qq_send"
-        })]
+        vec![
+            json!({
+                "tool": "invoke_plugin",
+                "plugin_path": "qq",
+                "node_id": "qq_send"
+            }),
+            json!({"tool": "respond"}),
+        ]
+    } else if context.session_id.starts_with("feishu:") {
+        vec![json!({"tool": "respond"})]
     } else {
         Vec::new()
     }
@@ -308,17 +313,25 @@ mod tests {
         .expect("qq");
         assert_eq!(
             qq.terminal_actions,
-            vec![json!({"tool": "invoke_plugin", "plugin_path": "qq", "node_id": "qq_send"})]
+            vec![
+                json!({"tool": "invoke_plugin", "plugin_path": "qq", "node_id": "qq_send"}),
+                json!({"tool": "respond"}),
+            ]
         );
 
-        for session in ["feishu:chat:1", ""] {
-            let other = handle(&NodeRequest {
-                node_id: "agent_behavior".to_string(),
-                context: context_for_session(session, None, None, &[]),
-            })
-            .expect("other");
-            assert!(other.terminal_actions.is_empty(), "{session}");
-        }
+        let feishu = handle(&NodeRequest {
+            node_id: "agent_behavior".to_string(),
+            context: context_for_session("feishu:chat:1", None, None, &[]),
+        })
+        .expect("feishu");
+        assert_eq!(feishu.terminal_actions, vec![json!({"tool": "respond"})]);
+
+        let other = handle(&NodeRequest {
+            node_id: "agent_behavior".to_string(),
+            context: context_for_session("", None, None, &[]),
+        })
+        .expect("other");
+        assert!(other.terminal_actions.is_empty());
     }
 
     #[test]
@@ -354,13 +367,13 @@ mod tests {
 
     /// The M3 golden suffix includes the outcome semantics.
     #[test]
-    fn golden_suffix_matches_the_m3_behavior() {
+    fn golden_suffix_matches_the_m3b_behavior() {
         let suffix = behavior_suffix(&context(
             Some("测试人格"),
             Some("--- Your own failure record ---\n\n- 重复错误：测试"),
             &["第一段渠道提示", "第二段渠道提示"],
         ));
-        assert_eq!(behavior_fingerprint(&suffix), 3_684_563_563_232_859_528);
+        assert_eq!(behavior_fingerprint(&suffix), 10_103_019_547_129_681_987);
     }
 
     #[test]
