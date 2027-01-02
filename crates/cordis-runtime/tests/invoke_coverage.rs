@@ -2196,7 +2196,13 @@ fn supervisor_marks_a_service_failing_after_three_restarts() {
     wait_until(
         "a failing service to be retried",
         Duration::from_secs(10),
-        || health_for(&host.service_health(), "suicide::suicide_serve").restarts > before,
+        || {
+            let services = host.service_health();
+            let health = health_for(&services, "suicide::suicide_serve");
+            // The supervisor may publish the new restart count a tick before
+            // the failing health bit; waiting for both removes that race.
+            health.restarts > before && !health.healthy
+        },
     );
     let services = host.service_health();
     let retried = health_for(&services, "suicide::suicide_serve");

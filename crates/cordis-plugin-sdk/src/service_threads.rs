@@ -410,15 +410,20 @@ mod tests {
         SHUTDOWN.store(false, Ordering::SeqCst);
         // A cooperative loop that a join will stop cleanly.
         let (first_tx, first_rx): (Sender<()>, Receiver<()>) = channel();
+        let (entered_tx, entered_rx): (Sender<()>, Receiver<()>) = channel();
         let _first = ServiceThreads::spawn("unit.first", move || {
             let _ = first_tx.send(());
             while !ServiceThreads::shutdown_requested() {
                 thread::sleep(Duration::from_millis(1));
+                let _ = entered_tx.send(());
             }
         });
         first_rx
             .recv_timeout(Duration::from_secs(5))
             .expect("first loop must run");
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("first loop must enter its body");
         assert_eq!(
             ServiceThreads::join_all(Duration::from_secs(5)),
             JoinOutcome::Joined { count: 1 }
@@ -427,8 +432,8 @@ mod tests {
         let (restart_tx, restart_rx): (Sender<()>, Receiver<()>) = channel();
         let second = ServiceThreads::spawn("unit.restarted", move || {
             while !ServiceThreads::shutdown_requested() {
-                let _ = restart_tx.send(());
                 thread::sleep(Duration::from_millis(1));
+                let _ = restart_tx.send(());
             }
         });
         restart_rx
