@@ -282,6 +282,10 @@ pub const AGENT_TOOL_RESPOND: &str = "respond";
 /// live behind this read-only tool.
 pub const AGENT_TOOL_RECALL_CHANNEL: &str = "recall_channel";
 
+/// Return the full soul persona on demand when the always-on preview is
+/// truncated.
+pub const AGENT_TOOL_RECALL_PERSONA: &str = "recall_persona";
+
 /// Plugin-iteration sessions end when the agent records its summary: the
 /// prompt promises "it ends the session immediately", and the promotion
 /// pipeline reads that summary. Without this the loop kept asking for another
@@ -2509,6 +2513,13 @@ impl<'a, H: AgentToolHost + ?Sized> AgentBackend for RuntimeShellAgentBackend<'a
                 let entries = self.host.agent_plugin_hint_entries();
                 Ok(channel_hint_payload(&entries, self.session_id))
             }
+            AGENT_TOOL_RECALL_PERSONA => {
+                parse_tool_value_arguments::<EmptyArgs>(arguments, name)?;
+                Ok(json!({
+                    "ok": true,
+                    "persona": session_persona(self.host, &self.soul_key),
+                }))
+            }
             AGENT_TOOL_GET_RUNTIME_STATUS => {
                 parse_tool_value_arguments::<EmptyArgs>(arguments, name)?;
                 self.host.agent_runtime_status()
@@ -3683,6 +3694,15 @@ fn shell_agent_tools() -> Vec<AgentToolSpec> {
             }),
         },
         AgentToolSpec {
+            name: AGENT_TOOL_RECALL_PERSONA,
+            description: "Return the full persona (soul overlay) for this session on demand. Use when the always-on persona preview is truncated; read-only.",
+            parameters: json!({
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false,
+            }),
+        },
+        AgentToolSpec {
             name: AGENT_TOOL_START_TASK,
             description: "Run one plugin node in the background instead of blocking the turn. \
                           Returns {task_id, state: \"running\"} immediately; poll get_task(task_id) \
@@ -3948,6 +3968,13 @@ statement with no lookup behind it must not be phrased like a fact. This \
 includes anything you inferred from the room's chatter.
 ";
 
+fn session_persona<H: AgentToolHost + ?Sized>(host: &H, soul_key: &str) -> Option<String> {
+    (!soul_key.is_empty()).then(|| {
+        let overlay = host.agent_soul_overlay(soul_key);
+        cordis_runtime::soul::persona_or_default(overlay.as_deref()).to_string()
+    })
+}
+
 /// The values handed to the iterable behavior plugin, assembled once so the
 /// plugin path and the built-in fallback render from exactly the same inputs.
 #[derive(Debug)]
@@ -3961,10 +3988,7 @@ struct ShellBehaviorContext {
 
 impl ShellBehaviorContext {
     fn gather<H: AgentToolHost + ?Sized>(host: &H, soul_key: &str, session_id: &str) -> Self {
-        let persona = (!soul_key.is_empty()).then(|| {
-            let overlay = host.agent_soul_overlay(soul_key);
-            cordis_runtime::soul::persona_or_default(overlay.as_deref()).to_string()
-        });
+        let persona = session_persona(host, soul_key);
         Self {
             session_id: session_id.to_string(),
             persona,
@@ -5755,6 +5779,24 @@ mod tests {
             .expect("recall");
         assert_eq!(output["channel"], "qq");
         assert_eq!(output["hints"], json!([]));
+    }
+
+    #[test]
+    fn recall_persona_tool_returns_the_full_soul() {
+        let host = FakeHost {
+            persona: Some("完整人格历史".to_string()),
+            ..FakeHost::default()
+        };
+        let mut backend = RuntimeShellAgentBackend {
+            host: &host,
+            session_id: "qq:group:1",
+            soul_key: "qq:group:1".to_string(),
+            behavior: OnceCell::new(),
+        };
+        let output = backend
+            .execute_tool(AGENT_TOOL_RECALL_PERSONA, json!({}), &mut Vec::new())
+            .expect("recall persona");
+        assert_eq!(output["persona"], "完整人格历史");
     }
 
     #[test]

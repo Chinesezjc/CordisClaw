@@ -68,6 +68,13 @@ kernel `recall_channel` tool instead of being re-sent every turn. Non-channel
 plugin hints stay in the suffix; hosts without structured entries keep the raw
 fallback.
 
+## On-demand persona
+
+A long persona overlay (over 4000 characters) is presented as a preview plus a
+pointers to the kernel `recall_persona` tool, which returns the full soul text;
+short personas remain whole. Group memory is already pointer-only and is read
+through the QQ plugin's `qq_get_group_memory` node rather than injected.
+
 ## Node
 
 - **agent_behavior** — render the prompt suffix from a behavior context
