@@ -3627,12 +3627,19 @@ kernel 只保留安全/权限、工具执行、回合循环、会话和 provider
   回合一取一缓存。基座提示删掉过时的静态 "YOUR TOOLS" 清单，改为以本次 tool
   interface 为准，并把“只调 suspend 才结束 / 调 qq_send 回复”改成终端回复/静默
   语义。新增 allowlist/plan/shared-host 测试。
-- [ ] **M5 历史事故/环境观测按需检索**：不把每次聊天都用到的规则和历史案例
-  全量塞进常驻提示。
+- [x] **M5a 渠道规则/历史案例按需检索**：有结构化 entries 时，behavior 插件
+  从常驻后缀里移除当前渠道（以及另一个渠道）的完整 system_hint，只留紧凑的
+  respond/suspend/send 核心约定和 `recall_channel` 指针；新 kernel 工具
+  `recall_channel` 按 session 前缀返回当前渠道完整规则/历史案例。非渠道插件
+  hints 继续常驻；无 entries 的旧宿主保留 raw fallback。新增 recall 选择、工具
+  执行、插件按需 note 与 allowlist 测试。
+- [ ] **M5b 人格/群记忆按需检索**：persona 和群记忆仍常驻；后续把可检索的
+  环境观测/群史迁出人格注入，接同一个 recall 机制。
 
 现状：模型现在可以 `request_iteration` 修改 `agent_behavior` 插件（插件目录内，
-走快照/回滚），kernel 仍只读。生产 binary 于 2027-01-02 02:27 重启（PID 2142963，
-三条服务 healthy），下次 agent 回合走新接缝；`agent_behavior` 工件已进 artifacts。
+走快照/回滚），kernel 仍只读。生产仍跑 main 的 M1（2027-01-02 11:22 重启，三条
+服务 healthy）；M2-M5 只在 stacked PR 中，未合并、未部署；`agent_behavior` 工件
+仍在 artifacts。
 
 ## 6. 建议优先级
 
