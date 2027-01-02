@@ -71,6 +71,12 @@ statement with no lookup behind it must not be phrased like a fact. This \
 includes anything you inferred from the room's chatter.
 ";
 
+#[derive(Debug, Deserialize)]
+struct PluginHintEntry {
+    plugin_path: String,
+    hint: String,
+}
+
 #[derive(Debug, Default, Deserialize)]
 struct BehaviorContext {
     #[serde(default)]
@@ -81,6 +87,8 @@ struct BehaviorContext {
     self_check_digest: Option<String>,
     #[serde(default)]
     plugin_hints: Vec<String>,
+    #[serde(default)]
+    plugin_hint_entries: Vec<PluginHintEntry>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -105,6 +113,10 @@ const NODE_DISCOVERY_NOTE: &str = "The loaded-plugin node catalog is omitted on 
 
 const OUTCOME_SEMANTICS: &str = "Ending a turn with `suspend` and no outbound send is a deliberate silent turn: that is a valid outcome, not a failure. Do not add filler speech just to avoid \"failing\". Only a turn that writes prose and calls no tool at all is the `no_tool_call` failure; that prose never reaches the room. A successful channel send that the runtime treats as terminal closes the turn by itself; do not call `suspend` after it. The native `respond` tool sends a final reply to the current channel and ends the turn; channel send tools remain available for extra messages.";
 
+fn is_channel_plugin(plugin_path: &str) -> bool {
+    matches!(plugin_path, "qq" | "feishu")
+}
+
 fn behavior_suffix(context: &BehaviorContext) -> String {
     let mut suffix = String::new();
     if let Some(persona) = &context.persona {
@@ -118,13 +130,32 @@ fn behavior_suffix(context: &BehaviorContext) -> String {
     suffix.push_str(OUTCOME_SEMANTICS);
     let channel_session =
         context.session_id.starts_with("qq:") || context.session_id.starts_with("feishu:");
-    let mut plugin_hints = context.plugin_hints.clone();
-    let omitted_catalog = channel_session
-        && plugin_hints
-            .first()
-            .is_some_and(|hint| hint.starts_with(CATALOG_PREFIX));
-    if omitted_catalog {
-        plugin_hints.remove(0);
+    let channel_plugin = if channel_session {
+        context.session_id.split(':').next().unwrap_or("")
+    } else {
+        ""
+    };
+    let plugin_hints = if channel_session && !context.plugin_hint_entries.is_empty() {
+        context
+            .plugin_hint_entries
+            .iter()
+            .filter(|entry| {
+                !is_channel_plugin(&entry.plugin_path) || entry.plugin_path == channel_plugin
+            })
+            .map(|entry| entry.hint.clone())
+            .collect()
+    } else {
+        let mut hints = context.plugin_hints.clone();
+        if channel_session
+            && hints
+                .first()
+                .is_some_and(|hint| hint.starts_with(CATALOG_PREFIX))
+        {
+            hints.remove(0);
+        }
+        hints
+    };
+    if channel_session {
         suffix.push_str("\n\n--- Node discovery ---\n\n");
         suffix.push_str(NODE_DISCOVERY_NOTE);
     }
@@ -214,7 +245,17 @@ fn docs_value() -> cordis_plugin_sdk::PluginDocs {
                             "session_id": {"type": "string"},
                             "persona": {"type": ["string", "null"]},
                             "self_check_digest": {"type": ["string", "null"]},
-                            "plugin_hints": {"type": "array", "items": {"type": "string"}}
+                            "plugin_hints": {"type": "array", "items": {"type": "string"}},
+                            "plugin_hint_entries": {
+                                "type": "array",
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "plugin_path": {"type": "string"},
+                                        "hint": {"type": "string"}
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -265,6 +306,7 @@ mod tests {
             persona: persona.map(str::to_string),
             self_check_digest: digest.map(str::to_string),
             plugin_hints: hints.iter().map(|hint| (*hint).to_string()).collect(),
+            plugin_hint_entries: Vec::new(),
         }
     }
 
@@ -348,6 +390,40 @@ mod tests {
         assert!(!suffix.contains("Loaded plugins"));
         assert!(!suffix.contains("git_status"));
         assert!(suffix.contains("QQ channel instructions"));
+        assert!(suffix.contains("--- Node discovery ---"));
+    }
+
+    #[test]
+    fn channel_hint_entries_drop_only_the_other_channel() {
+        let mut context = context_for_session(
+            "qq:group:1",
+            None,
+            None,
+            &[
+                "Loaded plugins (this catalog is generated from node docs):\n  git ->\n    git_status",
+                "RAW HINT",
+            ],
+        );
+        context.plugin_hint_entries = vec![
+            PluginHintEntry {
+                plugin_path: "qq".to_string(),
+                hint: "QQ HINT".to_string(),
+            },
+            PluginHintEntry {
+                plugin_path: "feishu".to_string(),
+                hint: "FEISHU HINT".to_string(),
+            },
+            PluginHintEntry {
+                plugin_path: "web".to_string(),
+                hint: "WEB HINT".to_string(),
+            },
+        ];
+        let suffix = behavior_suffix(&context);
+        assert!(!suffix.contains("Loaded plugins"));
+        assert!(suffix.contains("QQ HINT"));
+        assert!(suffix.contains("WEB HINT"));
+        assert!(!suffix.contains("FEISHU HINT"));
+        assert!(!suffix.contains("RAW HINT"));
         assert!(suffix.contains("--- Node discovery ---"));
     }
 

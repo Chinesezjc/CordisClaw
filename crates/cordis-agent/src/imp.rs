@@ -3874,6 +3874,7 @@ struct ShellBehaviorContext {
     persona: Option<String>,
     self_check_digest: Option<String>,
     plugin_hints: Vec<String>,
+    plugin_hint_entries: Vec<(String, String)>,
 }
 
 impl ShellBehaviorContext {
@@ -3887,6 +3888,7 @@ impl ShellBehaviorContext {
             persona,
             self_check_digest: host.agent_self_check_digest(),
             plugin_hints: host.agent_plugin_hints(),
+            plugin_hint_entries: host.agent_plugin_hint_entries(),
         }
     }
 
@@ -3896,6 +3898,13 @@ impl ShellBehaviorContext {
             "persona": self.persona.as_deref(),
             "self_check_digest": self.self_check_digest.as_deref(),
             "plugin_hints": self.plugin_hints.as_slice(),
+            "plugin_hint_entries": self
+                .plugin_hint_entries
+                .iter()
+                .map(|(plugin_path, hint)| {
+                    json!({"plugin_path": plugin_path, "hint": hint})
+                })
+                .collect::<Vec<_>>(),
         })
     }
 

@@ -41,6 +41,20 @@
                 "items": {
                   "type": "string"
                 }
+              },
+              "plugin_hint_entries": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "plugin_path": {
+                      "type": "string"
+                    },
+                    "hint": {
+                      "type": "string"
+                    }
+                  }
+                }
               }
             }
           }

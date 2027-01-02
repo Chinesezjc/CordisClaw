@@ -623,6 +623,22 @@ impl AgentToolHost for RuntimeHost {
         self.behavior_terminal_actions(context)
     }
 
+    fn agent_plugin_hint_entries(&self) -> Vec<(String, String)> {
+        let snapshot = self.current_snapshot();
+        snapshot
+            .plugin_registry()
+            .iter()
+            .filter_map(|(path, plugin)| {
+                let hint = plugin.docs.as_ref()?.system_hint.as_ref()?;
+                // Hints may carry `{setting:<key>}` placeholders that resolve
+                // against that plugin's `config/plugins/<name>.yaml` settings
+                // (e.g. qq's own uin), so a deployment value never has to be
+                // hard-coded in the plugin or resent every turn.
+                Some((path.clone(), snapshot.render_system_hint(&path, hint)))
+            })
+            .collect()
+    }
+
     fn agent_plugin_hints(&self) -> Vec<String> {
         let snapshot = self.current_snapshot();
         // 目录直接由各插件的 node 文档渲染：id + 摘要 + 入参 + 出参。
@@ -642,17 +658,9 @@ impl AgentToolHost for RuntimeHost {
         }
         let mut hints = vec![catalog];
         hints.extend(
-            snapshot
-                .plugin_registry()
-                .iter()
-                .filter_map(|(path, plugin)| {
-                    let hint = plugin.docs.as_ref()?.system_hint.as_ref()?;
-                    // Hints may carry `{setting:<key>}` placeholders that resolve
-                    // against that plugin's `config/plugins/<name>.yaml` settings
-                    // (e.g. qq's own uin), so a deployment value never has to be
-                    // hard-coded in the plugin or resent every turn.
-                    Some(snapshot.render_system_hint(&path, hint))
-                }),
+            self.agent_plugin_hint_entries()
+                .into_iter()
+                .map(|(_, hint)| hint),
         );
         hints
     }
