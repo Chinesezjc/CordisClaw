@@ -3620,8 +3620,13 @@ kernel 只保留安全/权限、工具执行、回合循环、会话和 provider
   结构化 entries，只丢掉另一个 channel 的 hint，保留非 channel 插件 hints 和当前
   channel hint；raw fallback 仍去掉 catalog。新增 host shared-entry 测试和插件
   QQ/Feishu/其他插件 hints 测试。
-- [ ] **M4c 原生工具过滤**：behavior 插件按会话暴露 native tool 子集，kernel 强制
-  执行；把 QQ/Feishu 的 turn-contract 提示进一步迁入 behavior 插件按需加载。
+- [x] **M4c 原生工具 allowlist**：behavior 插件为 `qq:`/`feishu:` 返回
+  `exposed_tools`（保留 invoke_plugin/respond/读写/自检/迭代等 19 项）；kernel 的
+  `tool_specs` 只暴露这些，`suspend` 仍由回合协议追加。宿主把 prompt suffix、
+  terminal actions、exposed tools 合成一个 `agent_behavior_plan`，agent backend 每
+  回合一取一缓存。基座提示删掉过时的静态 "YOUR TOOLS" 清单，改为以本次 tool
+  interface 为准，并把“只调 suspend 才结束 / 调 qq_send 回复”改成终端回复/静默
+  语义。新增 allowlist/plan/shared-host 测试。
 - [ ] **M5 历史事故/环境观测按需检索**：不把每次聊天都用到的规则和历史案例
   全量塞进常驻提示。
 

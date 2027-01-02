@@ -441,6 +441,34 @@ fn shared_host_exposes_plugin_hint_entries_with_plugin_paths() {
     assert!(entries.iter().all(|(_, hint)| !hint.is_empty()));
 }
 
+/// The unified plan exposes the allowlist and terminal actions together, so
+/// the agent backend can cache one behavior call per turn.
+#[test]
+fn shared_host_behavior_plan_includes_suffix_actions_and_exposed_tools() {
+    let host = shared_host();
+    let context = serde_json::json!({
+        "session_id": "qq:group:975594881",
+        "persona": null,
+        "self_check_digest": null,
+        "plugin_hints": [],
+    });
+    let plan = crate::agent_api::AgentToolHost::agent_behavior_plan(host, &context)
+        .expect("behavior plan trait call")
+        .expect("behavior plugin present");
+    assert!(plan["prompt_suffix"]
+        .as_str()
+        .is_some_and(|suffix| suffix.contains("--- Conduct")));
+    let actions = plan["terminal_actions"]
+        .as_array()
+        .expect("terminal actions");
+    assert!(actions.iter().any(|action| action["tool"] == "respond"));
+    let tools = plan["exposed_tools"].as_array().expect("exposed tools");
+    let names: Vec<&str> = tools.iter().filter_map(|tool| tool.as_str()).collect();
+    assert!(names.contains(&"invoke_plugin"), "{names:?}");
+    assert!(names.contains(&"respond"), "{names:?}");
+    assert!(!names.contains(&"my_team"), "{names:?}");
+}
+
 /// The fixed behavior plugin is loaded by the fixture host: the trait path
 /// forwards to the host, invokes the plugin, and fails open to the caller on a
 /// malformed context.

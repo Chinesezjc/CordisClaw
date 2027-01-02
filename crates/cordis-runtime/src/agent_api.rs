@@ -118,6 +118,13 @@ pub trait AgentToolHost {
     ) -> Result<Option<Vec<Value>>, RuntimeError> {
         Ok(None)
     }
+
+    /// The whole behavior plan for one request: prompt suffix, terminal
+    /// actions, and optional native-tool allowlist. Backends that cache this
+    /// need one provider call per turn instead of one per seam.
+    fn agent_behavior_plan(&self, _context: &Value) -> Result<Option<Value>, RuntimeError> {
+        Ok(None)
+    }
     /// Invoke a plugin node on behalf of `session_id`.
     ///
     /// The caller's identity is part of the contract: a plugin-iteration
@@ -604,6 +611,11 @@ mod default_seam_tests {
         assert_eq!(
             host.agent_behavior_terminal_actions(&serde_json::json!({}))
                 .expect("default terminal actions"),
+            None
+        );
+        assert_eq!(
+            host.agent_behavior_plan(&serde_json::json!({}))
+                .expect("default behavior plan"),
             None
         );
         let payload = serde_json::json!({"node_id": "suspend"});

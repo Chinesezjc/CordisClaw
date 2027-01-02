@@ -51,6 +51,14 @@ non-channel plugin hints, dropping only the other channel's protocol block. Olde
 hosts without structured entries fall back to the raw hint list, where the full
 node catalog is still omitted on channel sessions.
 
+## Native tool exposure
+
+Channel sessions receive a curated native-tool allowlist (`exposed_tools`): the
+channel gateway, `respond`, discovery, file/search/shell, and the self-iteration
+tools; the agent's session-tree/background/ops extras stay available to shell and
+driver sessions. The full plugin node catalog is not exposed directly; use
+`get_kernel_status` / `list_nodes` on demand.
+
 ## Node
 
 - **agent_behavior** — render the prompt suffix from a behavior context

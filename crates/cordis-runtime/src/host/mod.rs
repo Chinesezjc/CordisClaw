@@ -1893,6 +1893,19 @@ impl RuntimeHost {
         ))
     }
 
+    /// Ask the iterable behavior plugin for the complete behavior plan.
+    pub(crate) fn behavior_plan(
+        &self,
+        context: &serde_json::Value,
+    ) -> Result<Option<serde_json::Value>, RuntimeError> {
+        let payload = serde_json::json!({
+            "node_id": "agent_behavior",
+            "context": context,
+        });
+        let response = self.invoke("agent_behavior", "agent_behavior", payload.to_string())?;
+        parse_behavior_value(&response.payload).map(Some)
+    }
+
     pub(crate) fn llm_provider_plugin(&self) -> Option<String> {
         let snapshot = self.current_snapshot();
         for (plugin_path, plugin) in snapshot.plugin_registry().iter() {

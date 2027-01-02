@@ -623,6 +623,10 @@ impl AgentToolHost for RuntimeHost {
         self.behavior_terminal_actions(context)
     }
 
+    fn agent_behavior_plan(&self, context: &Value) -> Result<Option<Value>, RuntimeError> {
+        self.behavior_plan(context)
+    }
+
     fn agent_plugin_hint_entries(&self) -> Vec<(String, String)> {
         let snapshot = self.current_snapshot();
         snapshot

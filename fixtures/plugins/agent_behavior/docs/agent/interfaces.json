@@ -78,6 +78,12 @@
               "type": "object"
             }
           },
+          "exposed_tools": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
           "error": {
             "type": "string"
           }
