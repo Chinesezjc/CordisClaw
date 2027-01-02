@@ -74,6 +74,8 @@ includes anything you inferred from the room's chatter.
 #[derive(Debug, Default, Deserialize)]
 struct BehaviorContext {
     #[serde(default)]
+    session_id: String,
+    #[serde(default)]
     persona: Option<String>,
     #[serde(default)]
     self_check_digest: Option<String>,
@@ -92,11 +94,13 @@ struct NodeResponse {
     ok: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     prompt_suffix: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    terminal_actions: Vec<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
 }
 
-const OUTCOME_SEMANTICS: &str = "Ending a turn with `suspend` and no outbound send is a deliberate silent turn: that is a valid outcome, not a failure. Do not add filler speech just to avoid \"failing\". Only a turn that writes prose and calls no tool at all is the `no_tool_call` failure; that prose never reaches the room.";
+const OUTCOME_SEMANTICS: &str = "Ending a turn with `suspend` and no outbound send is a deliberate silent turn: that is a valid outcome, not a failure. Do not add filler speech just to avoid \"failing\". Only a turn that writes prose and calls no tool at all is the `no_tool_call` failure; that prose never reaches the room. A successful channel send that the runtime treats as terminal closes the turn by itself; do not call `suspend` after it.";
 
 fn behavior_suffix(context: &BehaviorContext) -> String {
     let mut suffix = String::new();
@@ -125,11 +129,24 @@ fn behavior_suffix(context: &BehaviorContext) -> String {
     suffix
 }
 
+fn terminal_actions(context: &BehaviorContext) -> Vec<serde_json::Value> {
+    if context.session_id.starts_with("qq:") {
+        vec![json!({
+            "tool": "invoke_plugin",
+            "plugin_path": "qq",
+            "node_id": "qq_send"
+        })]
+    } else {
+        Vec::new()
+    }
+}
+
 fn handle(request: &NodeRequest) -> Result<NodeResponse, String> {
     match request.node_id.as_str() {
         "agent_behavior" => Ok(NodeResponse {
             ok: true,
             prompt_suffix: Some(behavior_suffix(&request.context)),
+            terminal_actions: terminal_actions(&request.context),
             error: None,
         }),
         node_id => Err(format!("unknown node_id: {node_id}")),
@@ -143,12 +160,14 @@ fn api_handle(request: PluginRequest) -> PluginResponse {
             Err(error) => NodeResponse {
                 ok: false,
                 prompt_suffix: None,
+                terminal_actions: Vec::new(),
                 error: Some(error),
             },
         },
         Err(error) => NodeResponse {
             ok: false,
             prompt_suffix: None,
+            terminal_actions: Vec::new(),
             error: Some(format!("agent_behavior plugin: {error}")),
         },
     };
@@ -172,6 +191,7 @@ fn docs_value() -> cordis_plugin_sdk::PluginDocs {
                     "context": {
                         "type": "object",
                         "properties": {
+                            "session_id": {"type": "string"},
                             "persona": {"type": ["string", "null"]},
                             "self_check_digest": {"type": ["string", "null"]},
                             "plugin_hints": {"type": "array", "items": {"type": "string"}}
@@ -185,6 +205,7 @@ fn docs_value() -> cordis_plugin_sdk::PluginDocs {
                 "properties": {
                     "ok": {"type": "boolean"},
                     "prompt_suffix": {"type": "string"},
+                    "terminal_actions": {"type": "array", "items": {"type": "object"}},
                     "error": {"type": "string"}
                 }
             }),
@@ -210,7 +231,17 @@ mod tests {
     use super::*;
 
     fn context(persona: Option<&str>, digest: Option<&str>, hints: &[&str]) -> BehaviorContext {
+        context_for_session("", persona, digest, hints)
+    }
+
+    fn context_for_session(
+        session_id: &str,
+        persona: Option<&str>,
+        digest: Option<&str>,
+        hints: &[&str],
+    ) -> BehaviorContext {
         BehaviorContext {
+            session_id: session_id.to_string(),
             persona: persona.map(str::to_string),
             self_check_digest: digest.map(str::to_string),
             plugin_hints: hints.iter().map(|hint| (*hint).to_string()).collect(),
@@ -253,15 +284,37 @@ mod tests {
         hash
     }
 
-    /// The M1 golden suffix shared with the kernel fallback's own test.
     #[test]
-    fn golden_suffix_matches_the_m2_behavior() {
+    fn terminal_actions_are_channel_specific() {
+        let qq = handle(&NodeRequest {
+            node_id: "agent_behavior".to_string(),
+            context: context_for_session("qq:group:975594881", None, None, &[]),
+        })
+        .expect("qq");
+        assert_eq!(
+            qq.terminal_actions,
+            vec![json!({"tool": "invoke_plugin", "plugin_path": "qq", "node_id": "qq_send"})]
+        );
+
+        for session in ["feishu:chat:1", ""] {
+            let other = handle(&NodeRequest {
+                node_id: "agent_behavior".to_string(),
+                context: context_for_session(session, None, None, &[]),
+            })
+            .expect("other");
+            assert!(other.terminal_actions.is_empty(), "{session}");
+        }
+    }
+
+    /// The M3 golden suffix includes the outcome semantics.
+    #[test]
+    fn golden_suffix_matches_the_m3_behavior() {
         let suffix = behavior_suffix(&context(
             Some("测试人格"),
             Some("--- Your own failure record ---\n\n- 重复错误：测试"),
             &["第一段渠道提示", "第二段渠道提示"],
         ));
-        assert_eq!(behavior_fingerprint(&suffix), 4_017_410_820_915_367_610);
+        assert_eq!(behavior_fingerprint(&suffix), 3_684_563_563_232_859_528);
     }
 
     #[test]

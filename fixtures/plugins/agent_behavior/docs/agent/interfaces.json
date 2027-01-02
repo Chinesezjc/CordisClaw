@@ -21,6 +21,9 @@
           "context": {
             "type": "object",
             "properties": {
+              "session_id": {
+                "type": "string"
+              },
               "persona": {
                 "type": [
                   "string",
@@ -54,6 +57,12 @@
           },
           "prompt_suffix": {
             "type": "string"
+          },
+          "terminal_actions": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
           },
           "error": {
             "type": "string"

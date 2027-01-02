@@ -3597,8 +3597,16 @@ kernel 只保留安全/权限、工具执行、回合循环、会话和 provider
   text-only 无工具才是 `no_tool_call`；插件 golden 单独更新，kernel fallback 仍
   固定 M1。CLI 日志改为 `turn ended without an outbound send → silent`，避免把
   静默和失败统计混在一起读。
-- [ ] **M3 reply/silent 原子终结**：behavior 插件声明终端动作，kernel 执行当前渠道
-  发送并结束；不再要求模型先 `qq_send` 再 `suspend`。
+- [x] **M3a QQ 终端发送**：behavior 插件按 session id 为 `qq:` 会话声明
+  `terminal_actions`（`invoke_plugin/qq/qq_send`）；host 解析、agent backend 透传，
+  agent loop 在**成功投递**的终端动作后直接收尾，不再要求 `suspend` / 多一轮请求。失败
+  投递不结束，继续现有 nudge/重试路径。新增 host parser/shared-host 测试、agent
+  terminal-action 匹配/成功/失败测试；outcome semantics 增加“终端发送由 runtime
+  收尾，不要再调 suspend”的说明。Feishu 和“进度消息不算终结”的独立 respond 协议
+  仍未做，见 M3b。
+- [ ] **M3b Feishu / 完整 respond-silent 协议**：把 Feishu 的最终回复也纳入
+  terminal actions，并把“进度发送”和“最终回复”拆成两个动作/工具；模型不再需要
+  猜测哪个 send 是终结。
 - [ ] **M4 工具分层暴露**：插件只暴露当前回合需要的工具子集，kernel 强制执行；
   QQ/Feishu 的 turn-contract 提示迁入 behavior 插件。
 - [ ] **M5 历史事故/环境观测按需检索**：不把每次聊天都用到的规则和历史案例

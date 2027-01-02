@@ -901,6 +901,11 @@ impl AgentSession {
         // 在这一轮的响应预算里——与拆分前 `turn_started` 的起点逐字节一致。
         turn.started = Instant::now();
         let mut tool_events = Vec::new();
+        let terminal_actions = if self.require_end_tool {
+            backend.terminal_actions()
+        } else {
+            Vec::new()
+        };
 
         for round in 0..AGENT_MAX_TOOL_TURNS {
             // The backend's tool list is phase dependent: the iteration
@@ -1131,6 +1136,7 @@ impl AgentSession {
                 .tool_calls
                 .iter()
                 .any(|call| call.function.name == AGENT_TOOL_RECORD_ITERATION_SUMMARY);
+            let mut terminal_after_tools = false;
 
             if !message.tool_calls.is_empty() {
                 let available_tools = tool_specs
@@ -1215,6 +1221,13 @@ impl AgentSession {
                         &mut turn.attached,
                     );
                     let event_name = event.name.clone();
+                    if event.delivered()
+                        && terminal_actions.iter().any(|action| {
+                            terminal_action_matches(action, &event.name, &event.arguments)
+                        })
+                    {
+                        terminal_after_tools = true;
+                    }
                     let terminal_reply = event
                         .ok
                         .then_some(())
@@ -1307,7 +1320,7 @@ impl AgentSession {
                 // this point would sit between two tool results of the same
                 // assistant and break the chain).
                 flush_tool_failure_prompts(&mut messages, &mut tool_failure_prompts);
-                if ends_after_tools {
+                if ends_after_tools || terminal_after_tools {
                     turn.no_end_strikes = 0;
                     self.completed_turns += 1;
                     let closing = message.content.unwrap_or_default();
@@ -2373,7 +2386,7 @@ impl<'a, H: AgentToolHost + ?Sized> AgentBackend for RuntimeShellAgentBackend<'a
     /// plugin seam existed.
     fn system_prompt(&self) -> String {
         let mut prompt = shell_agent_system_prompt(!self.soul_key.is_empty());
-        let context = ShellBehaviorContext::gather(self.host, &self.soul_key);
+        let context = ShellBehaviorContext::gather(self.host, &self.soul_key, self.session_id);
         let suffix = match self.host.agent_behavior_prompt(&context.plugin_context()) {
             Ok(Some(suffix)) => suffix,
             Ok(None) => context.builtin_suffix(),
@@ -2386,6 +2399,21 @@ impl<'a, H: AgentToolHost + ?Sized> AgentBackend for RuntimeShellAgentBackend<'a
         };
         prompt.push_str(&suffix);
         prompt
+    }
+
+    fn terminal_actions(&self) -> Vec<Value> {
+        let context = ShellBehaviorContext::gather(self.host, &self.soul_key, self.session_id);
+        match self
+            .host
+            .agent_behavior_terminal_actions(&context.plugin_context())
+        {
+            Ok(Some(actions)) => actions,
+            Ok(None) => Vec::new(),
+            Err(error) => {
+                eprintln!("agent behavior terminal actions failed: {error}");
+                Vec::new()
+            }
+        }
     }
 
     fn tool_specs(&self) -> Vec<AgentToolSpec> {
@@ -2731,6 +2759,24 @@ fn spoken_for_history(
     } else {
         content.to_string()
     }
+}
+
+/// Does one behavior-declared terminal action describe this tool call?
+///
+/// The channel sends arrive as `invoke_plugin` calls, so the behavior action
+/// names the outer tool plus the plugin path/node that identify the send.
+fn terminal_action_matches(action: &Value, tool_name: &str, arguments: &Value) -> bool {
+    if action.get("tool").and_then(Value::as_str) != Some(tool_name) {
+        return false;
+    }
+    for field in ["plugin_path", "node_id"] {
+        if let Some(expected) = action.get(field).and_then(Value::as_str) {
+            if arguments.get(field).and_then(Value::as_str) != Some(expected) {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 /// Node names of the tools a turn ran, for the transcript.
@@ -3761,18 +3807,20 @@ includes anything you inferred from the room's chatter.
 /// plugin path and the built-in fallback render from exactly the same inputs.
 #[derive(Debug)]
 struct ShellBehaviorContext {
+    session_id: String,
     persona: Option<String>,
     self_check_digest: Option<String>,
     plugin_hints: Vec<String>,
 }
 
 impl ShellBehaviorContext {
-    fn gather<H: AgentToolHost + ?Sized>(host: &H, soul_key: &str) -> Self {
+    fn gather<H: AgentToolHost + ?Sized>(host: &H, soul_key: &str, session_id: &str) -> Self {
         let persona = (!soul_key.is_empty()).then(|| {
             let overlay = host.agent_soul_overlay(soul_key);
             cordis_runtime::soul::persona_or_default(overlay.as_deref()).to_string()
         });
         Self {
+            session_id: session_id.to_string(),
             persona,
             self_check_digest: host.agent_self_check_digest(),
             plugin_hints: host.agent_plugin_hints(),
@@ -3781,6 +3829,7 @@ impl ShellBehaviorContext {
 
     fn plugin_context(&self) -> Value {
         json!({
+            "session_id": self.session_id,
             "persona": self.persona.as_deref(),
             "self_check_digest": self.self_check_digest.as_deref(),
             "plugin_hints": self.plugin_hints.as_slice(),
@@ -4271,10 +4320,13 @@ mod tests {
         behavior_prompt: Option<String>,
         /// Simulate a broken behavior provider; the agent must fall back.
         behavior_error: bool,
+        /// `agent_behavior_terminal_actions` answer.
+        terminal_actions: Option<Vec<Value>>,
     }
 
     /// Reference host for backends that never consult soul/hints.
     static EMPTY_FAKE_HOST: FakeHost = FakeHost {
+        terminal_actions: None,
         behavior_prompt: None,
         behavior_error: false,
         persona: None,
@@ -4565,6 +4617,18 @@ mod tests {
             Ok(self.behavior_prompt.clone())
         }
 
+        fn agent_behavior_terminal_actions(
+            &self,
+            _context: &Value,
+        ) -> Result<Option<Vec<Value>>, RuntimeError> {
+            if self.behavior_error {
+                return Err(RuntimeError::InvalidArgument {
+                    message: "fake behavior provider failed".to_string(),
+                });
+            }
+            Ok(self.terminal_actions.clone())
+        }
+
         fn agent_soul_overlay(&self, _soul_key: &str) -> Option<String> {
             self.persona.clone()
         }
@@ -4591,6 +4655,7 @@ mod tests {
     #[test]
     fn a_channel_session_gets_the_chat_identity() {
         let host = FakeHost {
+            terminal_actions: None,
             behavior_prompt: None,
             behavior_error: false,
             persona: Some("毒舌运维".to_string()),
@@ -4632,6 +4697,7 @@ mod tests {
     #[test]
     fn behavior_provider_suffix_replaces_the_builtin_suffix() {
         let host = FakeHost {
+            terminal_actions: None,
             behavior_prompt: Some("\n\n--- Behavior provider ---\n".to_string()),
             ..FakeHost::default()
         };
@@ -4651,6 +4717,7 @@ mod tests {
     #[test]
     fn behavior_provider_error_falls_back_to_builtin_suffix() {
         let host = FakeHost {
+            terminal_actions: None,
             behavior_error: true,
             persona: Some("测试人格".to_string()),
             hints: vec!["HINT-MARK".to_string()],
@@ -4676,16 +4743,50 @@ mod tests {
     #[test]
     fn behavior_fallback_matches_the_m1_golden_suffix() {
         let host = FakeHost {
+            terminal_actions: None,
             persona: Some("测试人格".to_string()),
             hints: vec!["第一段渠道提示".to_string(), "第二段渠道提示".to_string()],
             digest: Some("--- Your own failure record ---\n\n- 重复错误：测试".to_string()),
             ..FakeHost::default()
         };
-        let context = ShellBehaviorContext::gather(&host, "qq:group:1");
+        let context = ShellBehaviorContext::gather(&host, "qq:group:1", "qq:group:1");
         assert_eq!(
             behavior_fingerprint(&context.builtin_suffix()),
             2_767_606_394_011_989_418
         );
+    }
+
+    #[test]
+    fn behavior_terminal_actions_are_forwarded_to_the_backend() {
+        let actions = vec![json!({
+            "tool": "invoke_plugin",
+            "plugin_path": "qq",
+            "node_id": "qq_send"
+        })];
+        let host = FakeHost {
+            terminal_actions: Some(actions.clone()),
+            ..FakeHost::default()
+        };
+        let backend = RuntimeShellAgentBackend {
+            host: &host,
+            session_id: "qq:group:1",
+            soul_key: String::new(),
+        };
+        assert_eq!(backend.terminal_actions(), actions);
+    }
+
+    #[test]
+    fn behavior_terminal_action_errors_fall_back_to_legacy_ending() {
+        let host = FakeHost {
+            behavior_error: true,
+            ..FakeHost::default()
+        };
+        let backend = RuntimeShellAgentBackend {
+            host: &host,
+            session_id: "qq:group:1",
+            soul_key: String::new(),
+        };
+        assert!(backend.terminal_actions().is_empty());
     }
 
     /// A missing capability is work, not a refusal.
@@ -4695,6 +4796,7 @@ mod tests {
     #[test]
     fn system_prompt_says_a_missing_tool_can_be_built() {
         let host = FakeHost {
+            terminal_actions: None,
             behavior_prompt: None,
             behavior_error: false,
             persona: None,
@@ -4730,6 +4832,7 @@ mod tests {
     #[test]
     fn system_prompt_describes_the_working_tree_not_a_fake_commit() {
         let host = FakeHost {
+            terminal_actions: None,
             behavior_prompt: None,
             behavior_error: false,
             persona: None,
@@ -4765,6 +4868,7 @@ mod tests {
     #[test]
     fn system_prompt_orders_persona_conduct_hints() {
         let host = FakeHost {
+            terminal_actions: None,
             behavior_prompt: None,
             behavior_error: false,
             persona: Some("毒舌运维".to_string()),
@@ -4821,6 +4925,7 @@ mod tests {
     #[test]
     fn plugin_hints_are_scoped_to_their_own_channel() {
         let host = FakeHost {
+            terminal_actions: None,
             behavior_prompt: None,
             behavior_error: false,
             persona: None,
@@ -5069,6 +5174,7 @@ mod tests {
         assert_eq!(spec.parameters["required"], json!(["iteration_id"]));
 
         let host = FakeHost {
+            terminal_actions: None,
             behavior_prompt: None,
             behavior_error: false,
             caller: None,
@@ -5116,6 +5222,7 @@ mod tests {
     #[test]
     fn set_soul_rejects_group_non_admin() {
         let host = FakeHost {
+            terminal_actions: None,
             behavior_prompt: None,
             behavior_error: false,
             caller: caller(true, false),
@@ -5133,6 +5240,7 @@ mod tests {
     #[test]
     fn set_soul_allows_group_admin() {
         let host = FakeHost {
+            terminal_actions: None,
             behavior_prompt: None,
             behavior_error: false,
             caller: caller(true, true),
@@ -5146,6 +5254,7 @@ mod tests {
     #[test]
     fn set_soul_allows_private_member() {
         let host = FakeHost {
+            terminal_actions: None,
             behavior_prompt: None,
             behavior_error: false,
             caller: caller(false, false),
@@ -5287,6 +5396,149 @@ mod tests {
         fn terminal_tool_reply(&self, name: &str, _output: &Value) -> Option<String> {
             (name == TEST_TOOL_RECORD).then_some("Terminal summary recorded.".to_string())
         }
+    }
+
+    struct TerminalActionTestBackend {
+        terminal_actions: Vec<Value>,
+        delivered: bool,
+        executed_tools: Vec<String>,
+    }
+
+    impl AgentBackend for TerminalActionTestBackend {
+        type Host = FakeHost;
+        fn host(&self) -> &FakeHost {
+            &EMPTY_FAKE_HOST
+        }
+        fn system_prompt(&self) -> String {
+            "terminal action backend".to_string()
+        }
+        fn tool_specs(&self) -> Vec<AgentToolSpec> {
+            vec![AgentToolSpec {
+                name: "invoke_plugin",
+                description: "Invoke one plugin node.",
+                parameters: json!({"type":"object","properties":{},"additionalProperties":true}),
+            }]
+        }
+        fn execute_tool(
+            &mut self,
+            name: &str,
+            _arguments: Value,
+            _attachments: &mut Vec<Value>,
+        ) -> Result<Value, RuntimeError> {
+            self.executed_tools.push(name.to_string());
+            Ok(json!({"ok": true, "payload": {"ok": self.delivered}}))
+        }
+        fn terminal_actions(&self) -> Vec<Value> {
+            self.terminal_actions.clone()
+        }
+    }
+
+    fn channel_send_call() -> cordis_plugin_sdk::llm::LlmMessage {
+        cordis_plugin_sdk::llm::LlmMessage {
+            tool_calls: vec![cordis_plugin_sdk::llm::LlmToolCall {
+                id: "call_send".to_string(),
+                call_type: "function".to_string(),
+                function: cordis_plugin_sdk::llm::LlmToolFunction {
+                    name: "invoke_plugin".to_string(),
+                    arguments: json!({
+                        "plugin_path": "qq",
+                        "node_id": "qq_send",
+                        "payload_json": {"node_id": "qq_send", "target": "group:1", "message": "hi"}
+                    })
+                    .to_string(),
+                },
+            }],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn terminal_action_matches_tool_and_plugin_route() {
+        let action = json!({"tool":"invoke_plugin","plugin_path":"qq","node_id":"qq_send"});
+        let arguments = json!({"plugin_path":"qq","node_id":"qq_send","payload_json":{}});
+        assert!(terminal_action_matches(
+            &action,
+            "invoke_plugin",
+            &arguments
+        ));
+        assert!(!terminal_action_matches(&action, "other", &arguments));
+        assert!(!terminal_action_matches(
+            &action,
+            "invoke_plugin",
+            &json!({"plugin_path":"feishu","node_id":"qq_send"})
+        ));
+        assert!(!terminal_action_matches(
+            &action,
+            "invoke_plugin",
+            &json!({"plugin_path":"qq","node_id":"qq_send_image"})
+        ));
+    }
+
+    #[test]
+    fn a_terminal_channel_send_ends_the_turn_without_a_suspend_round() {
+        let backend = TerminalActionTestBackend {
+            terminal_actions: vec![json!({
+                "tool": "invoke_plugin",
+                "plugin_path": "qq",
+                "node_id": "qq_send"
+            })],
+            delivered: true,
+            executed_tools: Vec::new(),
+        };
+        let provider = FakeLlmProvider::new(vec![channel_send_call()]);
+        let mut session =
+            AgentSession::new(LlmApiConfig::default(), "test").expect("build session");
+        session.set_require_end_tool(true);
+        let mut backend = backend;
+        let reply = session
+            .respond_with_provider(&mut backend, "hello", &provider, None)
+            .expect("agent reply");
+        assert_eq!(backend.executed_tools, vec!["invoke_plugin"]);
+        assert_eq!(reply.tool_events.len(), 1);
+        assert_eq!(
+            provider.seen_bodies.lock().expect("bodies").len(),
+            1,
+            "a delivered terminal send must not ask for a suspend round"
+        );
+    }
+
+    #[test]
+    fn a_failed_terminal_send_does_not_close_the_turn() {
+        let backend = TerminalActionTestBackend {
+            terminal_actions: vec![json!({
+                "tool": "invoke_plugin",
+                "plugin_path": "qq",
+                "node_id": "qq_send"
+            })],
+            delivered: false,
+            executed_tools: Vec::new(),
+        };
+        let suspend = cordis_plugin_sdk::llm::LlmMessage {
+            tool_calls: vec![cordis_plugin_sdk::llm::LlmToolCall {
+                id: "call_suspend".to_string(),
+                call_type: "function".to_string(),
+                function: cordis_plugin_sdk::llm::LlmToolFunction {
+                    name: AGENT_TOOL_END_TURN.to_string(),
+                    arguments: "{}".to_string(),
+                },
+            }],
+            ..Default::default()
+        };
+        let provider = FakeLlmProvider::new(vec![channel_send_call(), suspend]);
+        let mut session =
+            AgentSession::new(LlmApiConfig::default(), "test").expect("build session");
+        session.set_require_end_tool(true);
+        let mut backend = backend;
+        let reply = session
+            .respond_with_provider(&mut backend, "hello", &provider, None)
+            .expect("agent reply");
+        assert_eq!(backend.executed_tools, vec!["invoke_plugin"]);
+        assert_eq!(reply.tool_events.len(), 1);
+        assert_eq!(
+            provider.seen_bodies.lock().expect("bodies").len(),
+            2,
+            "a failed send must get another model round"
+        );
     }
 
     /// 循环会分派工具、把结果并回历史，并在下一轮拿到最终答复。
@@ -6017,6 +6269,7 @@ mod tests {
     #[test]
     fn a_session_can_inspect_its_tree_and_message_a_neighbour() {
         let host = FakeHost {
+            terminal_actions: None,
             behavior_prompt: None,
             behavior_error: false,
             persona: None,
@@ -7446,6 +7699,7 @@ mod tests {
         let digest = cordis_runtime::image_cache::digest_hex(png);
         std::fs::write(media.join(&digest), png).expect("cache the image");
         let host = FakeHost {
+            terminal_actions: None,
             behavior_prompt: None,
             behavior_error: false,
             media_dir: media,
@@ -7501,6 +7755,7 @@ mod tests {
         let digest = cordis_runtime::image_cache::digest_hex(png);
         std::fs::write(media.join(&digest), png).expect("cache the image");
         let host = FakeHost {
+            terminal_actions: None,
             behavior_prompt: None,
             behavior_error: false,
             media_dir: media,
@@ -7536,6 +7791,7 @@ mod tests {
         let digest = cordis_runtime::image_cache::digest_hex(png);
         std::fs::write(media.join(format!("{digest}.png")), png).expect("cache the image");
         let host = FakeHost {
+            terminal_actions: None,
             behavior_prompt: None,
             behavior_error: false,
             media_dir: media,
@@ -7948,6 +8204,7 @@ mod tests {
         let digest = cordis_runtime::image_cache::digest_hex(png);
         std::fs::write(media.join(&digest), png).expect("cache the image");
         let host = FakeHost {
+            terminal_actions: None,
             behavior_prompt: None,
             behavior_error: false,
             media_dir: media,
@@ -8250,6 +8507,7 @@ mod tests {
     #[test]
     fn the_system_prompt_carries_the_failure_record_once() {
         let host = FakeHost {
+            terminal_actions: None,
             behavior_prompt: None,
             behavior_error: false,
             digest: Some("--- Your own failure record ---\n\n重复了 3 次空搜索。".to_string()),
@@ -8940,6 +9198,7 @@ mod tests {
 
         let dir = tempfile::tempdir().expect("tempdir");
         let spilling = FakeHost {
+            terminal_actions: None,
             behavior_prompt: None,
             behavior_error: false,
             spill_path: Some(dir.path().join("spill.txt").display().to_string()),
@@ -8957,6 +9216,7 @@ mod tests {
 
         // 路径长到连预览都装不下：`bound` 返回 None，退回内联截断。
         let tiny_preview = FakeHost {
+            terminal_actions: None,
             behavior_prompt: None,
             behavior_error: false,
             spill_path: Some("x".repeat(30_000)),

@@ -100,6 +100,16 @@ pub trait AgentToolHost {
     fn agent_behavior_prompt(&self, _context: &Value) -> Result<Option<String>, RuntimeError> {
         Ok(None)
     }
+
+    /// Ask the iterable behavior capability which channel tool calls end a
+    /// turn. `Ok(None)` / an empty list leaves the legacy suspend protocol in
+    /// place.
+    fn agent_behavior_terminal_actions(
+        &self,
+        _context: &Value,
+    ) -> Result<Option<Vec<Value>>, RuntimeError> {
+        Ok(None)
+    }
     /// Invoke a plugin node on behalf of `session_id`.
     ///
     /// The caller's identity is part of the contract: a plugin-iteration
@@ -582,6 +592,11 @@ mod default_seam_tests {
                 .expect("default behavior seam"),
             None
         );
+        assert_eq!(
+            host.agent_behavior_terminal_actions(&serde_json::json!({}))
+                .expect("default terminal actions"),
+            None
+        );
         let payload = serde_json::json!({"node_id": "suspend"});
         assert!(host
             .agent_invoke_plugin("session", "plugin", "node", payload.clone())
@@ -685,6 +700,10 @@ pub trait AgentBackend {
     type Host: AgentToolHost + ?Sized;
     fn system_prompt(&self) -> String;
     fn tool_specs(&self) -> Vec<AgentToolSpec>;
+    /// Behavior-declared tool calls that close a turn after a successful send.
+    fn terminal_actions(&self) -> Vec<Value> {
+        Vec::new()
+    }
     /// 执行一次工具调用。
     ///
     /// `attachments` 是本轮的 `view_image` 待附加队列（`image_url` content

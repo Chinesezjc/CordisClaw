@@ -25,6 +25,14 @@ tool at all is the `no_tool_call` failure. The kernel `selfcheck` already skips
 assistant turns that ran tools (including `suspend`), so this rule removes the
 model's misreading rather than changing failure accounting.
 
+## Terminal actions
+
+For `qq:` sessions the plugin also declares the terminal send action
+(`invoke_plugin` → `qq` → `qq_send`). The kernel closes a turn after that send
+delivers, so a normal reply no longer needs a second `suspend` call. A failed
+send does not close the turn. Feishu and a separate progress-message protocol
+are still pending.
+
 ## Node
 
 - **agent_behavior** — render the prompt suffix from a behavior context
