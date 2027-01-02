@@ -656,6 +656,7 @@ mod default_seam_tests {
         assert_eq!(backend.tool_scope_label(), "agent");
         let output = serde_json::json!({"ok": true});
         assert_eq!(backend.terminal_tool_reply("invoke_plugin", &output), None);
+        assert!(backend.terminal_actions().is_empty());
         assert!(backend.system_prompt().is_empty());
         assert!(backend.tool_specs().is_empty());
         assert_eq!(backend.host().agent_plugin_hints(), Vec::<String>::new());

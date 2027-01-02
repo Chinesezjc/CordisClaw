@@ -5880,6 +5880,11 @@ mod tests {
             "invoke_plugin",
             &json!({"plugin_path":"qq","node_id":"qq_send_image"})
         ));
+        assert!(terminal_action_matches(
+            &json!({"tool": "invoke_plugin"}),
+            "invoke_plugin",
+            &json!({})
+        ));
     }
 
     #[test]
