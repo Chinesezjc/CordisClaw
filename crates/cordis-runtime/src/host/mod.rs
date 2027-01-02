@@ -982,6 +982,43 @@ pub(crate) fn attach_sink_fields(payload: &mut serde_json::Value, sink: Option<(
     payload["sink_key"] = serde_json::Value::String(key);
 }
 
+/// Render the behavior suffix through the fixed interaction plugin.
+///
+/// The plugin path is intentionally fixed: it is the one iterable behavior
+/// surface, not an arbitrary provider election. Missing or broken plugin
+/// output becomes a provider error; the agent backend then uses its built-in
+/// suffix.
+pub(crate) fn parse_behavior_reply(raw: &str) -> Result<String, RuntimeError> {
+    let value: serde_json::Value =
+        serde_json::from_str(raw).map_err(|err| RuntimeError::InvalidArgument {
+            message: format!("agent_behavior reply is not JSON: {err}"),
+        })?;
+    if value.get("ok").and_then(serde_json::Value::as_bool) != Some(true) {
+        let detail = value
+            .get("error")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("behavior provider reported failure without an error message");
+        return Err(RuntimeError::InvalidArgument {
+            message: format!("agent_behavior: {detail}"),
+        });
+    }
+    value
+        .get("prompt_suffix")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string)
+        .ok_or_else(|| RuntimeError::InvalidArgument {
+            message: "agent_behavior reply has no string prompt_suffix field".to_string(),
+        })
+}
+
+/// Convert a plugin invocation result into the host's optional behavior suffix.
+pub(crate) fn parse_behavior_response(
+    response: Result<PluginResponse, RuntimeError>,
+) -> Result<Option<String>, RuntimeError> {
+    let response = response?;
+    parse_behavior_reply(&response.payload).map(Some)
+}
+
 /// 解析 provider 插件的回复。
 ///
 /// 抽成自由函数以便直接单测每条失败路径（非 JSON / ok=false / 缺 message），
@@ -1797,6 +1834,22 @@ impl RuntimeHost {
                 host: self,
                 plugin_path,
             })
+    }
+
+    /// Ask the iterable behavior plugin for the interaction prompt suffix.
+    pub(crate) fn behavior_prompt(
+        &self,
+        context: &serde_json::Value,
+    ) -> Result<Option<String>, RuntimeError> {
+        let payload = serde_json::json!({
+            "node_id": "agent_behavior",
+            "context": context,
+        });
+        parse_behavior_response(self.invoke(
+            "agent_behavior",
+            "agent_behavior",
+            payload.to_string(),
+        ))
     }
 
     pub(crate) fn llm_provider_plugin(&self) -> Option<String> {

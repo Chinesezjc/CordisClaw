@@ -1,0 +1,33 @@
+# agent_behavior
+
+The iterable interaction layer. This plugin renders the **behavior suffix** that
+the kernel appends to the base system prompt: the persona overlay, conduct
+contract, the model's own failure record, and plugin-specific instructions.
+
+## Boundary
+
+The kernel keeps the parts that must not be rewritten by an agent:
+
+- the base identity and safety/authority rules;
+- tool execution, permissions, and write scope;
+- the turn loop, session/history, and provider transport.
+
+This plugin owns the rules that define how the agent *behaves* in a room:
+tone/persona, conduct, incident-derived instructions, and how plugin hints are
+composed. The kernel appends a safety floor independently; this plugin cannot
+remove it.
+
+## Node
+
+- **agent_behavior** — render the prompt suffix from a behavior context
+  (`persona`, `self_check_digest`, `plugin_hints`). Capability node: the kernel
+  invokes it directly; it is not exposed to the model as a tool. When the
+  plugin is absent, broken, or returns an invalid payload, the kernel falls
+  back to its built-in suffix.
+
+## Editing
+
+Change this plugin through PluginIteration (`request_iteration` on
+`agent_behavior`). Keep the golden suffix test in sync when the behavior
+changes; the kernel's fallback has its own golden test and intentionally stays
+independent of this plugin.

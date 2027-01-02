@@ -1,0 +1,73 @@
+{
+  "plugin_id": "agent_behavior",
+  "plugin_path": "agent_behavior",
+  "plugin_version": "0.1.0",
+  "abi_version": 2,
+  "command_name": null,
+  "nodes": [
+    {
+      "id": "agent_behavior",
+      "summary": "Render the interactive system-prompt suffix (persona, conduct, failure record, plugin hints) from the behavior context. Capability node: its presence overrides the kernel's built-in suffix.",
+      "input_schema": {
+        "type": "object",
+        "required": [
+          "node_id",
+          "context"
+        ],
+        "properties": {
+          "node_id": {
+            "const": "agent_behavior"
+          },
+          "context": {
+            "type": "object",
+            "properties": {
+              "persona": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "self_check_digest": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "plugin_hints": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      },
+      "output_schema": {
+        "type": "object",
+        "required": [
+          "ok"
+        ],
+        "properties": {
+          "ok": {
+            "type": "boolean"
+          },
+          "prompt_suffix": {
+            "type": "string"
+          },
+          "error": {
+            "type": "string"
+          }
+        }
+      },
+      "side_effects": [],
+      "failure_modes": [
+        "malformed context",
+        "unknown node_id"
+      ],
+      "node_type": "router",
+      "agent_accessible": false
+    }
+  ],
+  "system_hint": null
+}

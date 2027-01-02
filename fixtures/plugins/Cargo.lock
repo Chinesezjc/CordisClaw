@@ -20,6 +20,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "agent_behavior"
+version = "0.1.0"
+dependencies = [
+ "cordis-plugin-sdk",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "alloc-no-stdlib"
 version = "3.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

@@ -1,0 +1,25 @@
+[package]
+name = "agent_behavior"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+crate-type = ["rlib", "dylib"]
+
+[package.metadata.cordis]
+plugin_path = "agent_behavior"
+abi_kind = "rust"
+declared_nodes = ["agent_behavior"]
+children = []
+# The behavior plugin builds its interface manifest from its exported docs;
+# the scaffold check allows that first build to generate it.
+allow_generated_docs = true
+
+[package.metadata.cordis.abi_fingerprint]
+crate_hash = "crate_agent_behavior_v1"
+api_hash = "api_v2"
+
+[dependencies]
+cordis-plugin-sdk = { path = "../../../crates/cordis-plugin-sdk" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

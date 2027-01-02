@@ -305,6 +305,72 @@ fn parse_llm_reply_rejects_malformed_payloads() {
     assert!(err.to_string().contains("malformed message"), "{err}");
 }
 
+#[test]
+fn parse_behavior_reply_accepts_a_rendered_suffix() {
+    let suffix = super::parse_behavior_reply(r#"{"ok":true,"prompt_suffix":"suffix"}"#)
+        .expect("well-formed reply");
+    assert_eq!(suffix, "suffix");
+}
+
+#[test]
+fn parse_behavior_reply_rejects_provider_failures_and_malformed_payloads() {
+    let err = super::parse_behavior_reply(r#"{"ok":false,"error":"broken"}"#)
+        .expect_err("ok=false must fail");
+    assert!(err.to_string().contains("broken"), "{err}");
+    let err = super::parse_behavior_reply(r#"{"ok":false}"#).expect_err("must fail");
+    assert!(
+        err.to_string().contains("without an error message"),
+        "{err}"
+    );
+    let err = super::parse_behavior_reply("not json").expect_err("must fail");
+    assert!(err.to_string().contains("is not JSON"), "{err}");
+    let err = super::parse_behavior_reply(r#"{"ok":true}"#).expect_err("must fail");
+    assert!(err.to_string().contains("no string prompt_suffix"), "{err}");
+    let err =
+        super::parse_behavior_reply(r#"{"ok":true,"prompt_suffix":4}"#).expect_err("must fail");
+    assert!(err.to_string().contains("no string prompt_suffix"), "{err}");
+}
+
+#[test]
+fn parse_behavior_response_maps_the_invocation_result() {
+    let response = super::parse_behavior_response(Ok(crate::plugin::abi::PluginResponse {
+        payload: r#"{"ok":true,"prompt_suffix":"rendered"}"#.to_string(),
+    }))
+    .expect("valid response");
+    assert_eq!(response.as_deref(), Some("rendered"));
+
+    let err = super::parse_behavior_response(Err(RuntimeError::InvalidArgument {
+        message: "invoke failed".to_string(),
+    }))
+    .expect_err("invocation error must surface");
+    assert!(err.to_string().contains("invoke failed"), "{err}");
+}
+
+/// The fixed behavior plugin is loaded by the fixture host: the trait path
+/// forwards to the host, invokes the plugin, and fails open to the caller on a
+/// malformed context.
+#[test]
+fn shared_host_renders_the_behavior_suffix_through_the_plugin() {
+    let host = shared_host();
+    let context = serde_json::json!({
+        "persona": "测试人格",
+        "self_check_digest": null,
+        "plugin_hints": ["渠道提示"],
+    });
+    let suffix = crate::agent_api::AgentToolHost::agent_behavior_prompt(host, &context)
+        .expect("behavior trait call")
+        .expect("behavior plugin present");
+    assert!(suffix.contains("--- Persona (per-user soul) ---"));
+    assert!(suffix.contains("测试人格"));
+    assert!(suffix.contains("--- Conduct (hard boundaries) ---"));
+    assert!(suffix.contains("渠道提示"));
+
+    let err =
+        crate::agent_api::AgentToolHost::agent_behavior_prompt(host, &serde_json::Value::Null)
+            .expect_err("null context must be rejected by the plugin");
+    assert!(err.to_string().contains("agent_behavior"), "{err}");
+}
+
 /// 带 sink 时两个字段出现；不带时整个不出现——插件据此判定走非流式。
 #[test]
 fn attach_sink_fields_is_all_or_nothing() {

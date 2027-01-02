@@ -90,6 +90,16 @@ pub trait AgentToolHost {
     /// conventions (e.g. chat mode vs suspend for a messaging plugin) are
     /// injected automatically without hardcoding them in the kernel.
     fn agent_plugin_hints(&self) -> Vec<String>;
+
+    /// Render the interaction behavior suffix from the iterable behavior
+    /// capability node.
+    ///
+    /// `Ok(None)` means no behavior provider is loaded; the caller appends its
+    /// built-in suffix. A provider error is reported here so the caller can
+    /// log it before using the same fallback.
+    fn agent_behavior_prompt(&self, _context: &Value) -> Result<Option<String>, RuntimeError> {
+        Ok(None)
+    }
     /// Invoke a plugin node on behalf of `session_id`.
     ///
     /// The caller's identity is part of the contract: a plugin-iteration
@@ -567,6 +577,11 @@ mod default_seam_tests {
         assert!(host.agent_reload_runtime("plugin").is_err());
         assert!(host.agent_build_plugins("plugin").is_err());
         assert!(host.agent_plugin_hints().is_empty());
+        assert_eq!(
+            host.agent_behavior_prompt(&serde_json::json!({}))
+                .expect("default behavior seam"),
+            None
+        );
         let payload = serde_json::json!({"node_id": "suspend"});
         assert!(host
             .agent_invoke_plugin("session", "plugin", "node", payload.clone())

@@ -3573,6 +3573,37 @@ cd fixtures/plugins/expr/lexer && cargo test --lib  # excluded, external tests o
   全部走 `/v1/responses`，没有 provider 错误；三条服务 healthy。这两轮 bot 都以
   suspend 结束，群里没有可见回复，是模型/策略选择而非传输失败。
 
+### 5.10 交互层插件化（长期方案；2027-01-02 开始）
+
+目标：把会变的交互策略从 kernel 拆到可迭代的 `agent_behavior` 插件；
+kernel 只保留安全/权限、工具执行、回合循环、会话和 provider 传输。模型通过
+现有 PluginIteration 改 behavior 插件，不改 kernel。
+
+- [x] **M1 接缝**：新增 `agent_behavior` 插件与 `agent_behavior` 能力节点；
+  `AgentToolHost::agent_behavior_prompt` + `RuntimeHost::behavior_prompt` 固定插件
+  路径调用；agent backend 把 persona/conduct/failure record/plugin hints 的拼接交给
+  插件，插件缺失、报错或返回非法 payload 时回退到 kernel 内置 suffix。kernel 的
+  base prompt、身份/安全规则、工具清单和回合循环未动。
+- [x] **M1 行为等价**：内置 suffix 与插件 suffix 共用 M1 golden hash
+  `2_767_606_394_011_989_418`；插件单测覆盖 persona/conduct/failure/hints 组合和
+  非法请求；host 用 shared host 实际加载 `agent_behavior` 验证；新增
+  `agent_behavior` 测试和接口文档。`agent_behavior` 的 `docs/agent/interfaces.json`
+  由工件构建生成。
+- [ ] **M2 回合结果分类**：先把“主动沉默”和写了正文却没发送/空回复/reasoning-only
+  区分开，kernel 的 inbox/selfcheck 改用 behavior 插件结论；先审计模型控诉的
+  “沉默也算失败”是否真的成立（`selfcheck::NoToolCall` 指正文没调工具，CLI 的
+  `turn produced no tool call → silent` 是日志；suspend 不一定被记为失败）。
+- [ ] **M3 reply/silent 原子终结**：behavior 插件声明终端动作，kernel 执行当前渠道
+  发送并结束；不再要求模型先 `qq_send` 再 `suspend`。
+- [ ] **M4 工具分层暴露**：插件只暴露当前回合需要的工具子集，kernel 强制执行；
+  QQ/Feishu 的 turn-contract 提示迁入 behavior 插件。
+- [ ] **M5 历史事故/环境观测按需检索**：不把每次聊天都用到的规则和历史案例
+  全量塞进常驻提示。
+
+现状：模型现在可以 `request_iteration` 修改 `agent_behavior` 插件（插件目录内，
+走快照/回滚），kernel 仍只读。生产 binary 于 2027-01-02 02:27 重启（PID 2142963，
+三条服务 healthy），下次 agent 回合走新接缝；`agent_behavior` 工件已进 artifacts。
+
 ## 6. 建议优先级
 
 1. **闭合执行引擎缺口** — `gate.rs` 接入或清理、`ArcSpec.required` 强制执行、`KeyedPair`/`KeyedGroup` 真正的键控匹配。这些是设计文档承诺但未生效的核心语义。

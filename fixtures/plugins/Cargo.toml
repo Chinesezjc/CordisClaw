@@ -38,5 +38,6 @@ members = [
     "llm_openai",
     "image_gen",
     "code",
+    "agent_behavior",
 ]
 resolver = "2"

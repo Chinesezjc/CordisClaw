@@ -996,43 +996,42 @@ impl AgentSession {
             );
             let mut transport = self.config.to_transport();
             transport.prompt_cache_key = backend.prompt_cache_key().map(str::to_string);
-            let parts =
-                match provider.complete(request_body, sink.clone(), transport) {
-                    Ok(parts) => parts,
-                    // A single unsupported image poisons the whole history: every
-                    // later request replays it and gets the same 400. Drop the image
-                    // parts and try the turn again — text survives, pictures do not.
-                    Err(err) if !turn.images_stripped && err.to_string().contains("image") => {
-                        turn.images_stripped = true;
-                        emit_agent_diagnostic(format!(
-                            "agent_image_rejected kind={} turn={} err={:?}",
-                            self.kind,
-                            round,
-                            err.to_string()
-                        ));
-                        strip_image_parts(&mut messages);
-                        strip_image_parts(&mut self.history);
-                        turn.empty_response_strikes = 0;
-                        continue;
-                    }
-                    // A provider failure after the message went out is not a
-                    // reason to replay the whole turn: the room already heard it.
-                    Err(err) if !tool_events.is_empty() => {
-                        emit_agent_diagnostic(format!(
-                            "agent_provider_failed_after_delivery kind={} turn={} err={:?}",
-                            self.kind,
-                            round,
-                            err.to_string()
-                        ));
-                        self.completed_turns += 1;
-                        return Ok(AgentReply {
-                            response_id: None,
-                            content: String::new(),
-                            tool_events,
-                        });
-                    }
-                    Err(err) => return Err(err),
-                };
+            let parts = match provider.complete(request_body, sink.clone(), transport) {
+                Ok(parts) => parts,
+                // A single unsupported image poisons the whole history: every
+                // later request replays it and gets the same 400. Drop the image
+                // parts and try the turn again — text survives, pictures do not.
+                Err(err) if !turn.images_stripped && err.to_string().contains("image") => {
+                    turn.images_stripped = true;
+                    emit_agent_diagnostic(format!(
+                        "agent_image_rejected kind={} turn={} err={:?}",
+                        self.kind,
+                        round,
+                        err.to_string()
+                    ));
+                    strip_image_parts(&mut messages);
+                    strip_image_parts(&mut self.history);
+                    turn.empty_response_strikes = 0;
+                    continue;
+                }
+                // A provider failure after the message went out is not a
+                // reason to replay the whole turn: the room already heard it.
+                Err(err) if !tool_events.is_empty() => {
+                    emit_agent_diagnostic(format!(
+                        "agent_provider_failed_after_delivery kind={} turn={} err={:?}",
+                        self.kind,
+                        round,
+                        err.to_string()
+                    ));
+                    self.completed_turns += 1;
+                    return Ok(AgentReply {
+                        response_id: None,
+                        content: String::new(),
+                        tool_events,
+                    });
+                }
+                Err(err) => return Err(err),
+            };
             let (message, response_id, finish_reason) =
                 (parts.message, parts.response_id, parts.finish_reason);
 
@@ -2366,41 +2365,26 @@ impl<'a, H: AgentToolHost + ?Sized> AgentBackend for RuntimeShellAgentBackend<'a
     fn capability_notice(&self, previous: Option<&CapabilityMemo>) -> Option<CapabilityNotice> {
         self.host.agent_capability_notice(previous)
     }
-    /// Four-part prompt — base, persona overlay, conduct contract, plugin
-    /// hints. The persona overlay only shapes tone (its disclaimer says so
-    /// explicitly) and never overrides the conduct contract, which applies to
-    /// every channel. Plugin hints still land last so channel mechanics keep
-    /// the highest recency.
+    /// Base identity/safety plus the iterable behavior suffix.
+    ///
+    /// The suffix itself comes from the `agent_behavior` capability plugin. If
+    /// no provider is loaded, or it errors/returns an invalid payload, the
+    /// kernel falls back to the same built-in suffix it shipped before the
+    /// plugin seam existed.
     fn system_prompt(&self) -> String {
         let mut prompt = shell_agent_system_prompt(!self.soul_key.is_empty());
-        // Channel sessions always carry a persona: the room's own soul when it
-        // has one, the built-in default otherwise. Shell sessions (no soul_key)
-        // stay persona-free.
-        if !self.soul_key.is_empty() {
-            let overlay = self.host.agent_soul_overlay(&self.soul_key);
-            let persona = cordis_runtime::soul::persona_or_default(overlay.as_deref());
-            prompt.push_str("\n\n--- Persona (per-user soul) ---\n\n");
-            prompt.push_str(PERSONA_DISCLAIMER);
-            prompt.push_str(persona);
-        }
-        prompt.push_str("\n\n--- Conduct (hard boundaries) ---\n\n");
-        prompt.push_str(CONDUCT_CONTRACT.trim_end());
-        // The bot's own failure record rides last: it is the most specific
-        // instruction in the prompt and the one most easily ignored if buried.
-        if let Some(digest) = self.host.agent_self_check_digest() {
-            prompt.push_str("\n\n--- Your own failure record ---\n\n");
-            prompt.push_str(digest.trim_start_matches("--- Your own failure record ---\n\n"));
-        }
-        let hints = self.host.agent_plugin_hints();
-        if !hints.is_empty() {
-            prompt.push_str("\n\n--- Plugin-specific instructions ---\n\n");
-            prompt.push_str(PLUGIN_HINT_SCOPE_RULE);
-            prompt.push_str("\n\n");
-            for hint in &hints {
-                prompt.push_str(hint);
-                prompt.push_str("\n\n");
+        let context = ShellBehaviorContext::gather(self.host, &self.soul_key);
+        let suffix = match self.host.agent_behavior_prompt(&context.plugin_context()) {
+            Ok(Some(suffix)) => suffix,
+            Ok(None) => context.builtin_suffix(),
+            Err(error) => {
+                eprintln!(
+                    "agent behavior provider failed: {error}; using built-in behavior suffix"
+                );
+                context.builtin_suffix()
             }
-        }
+        };
+        prompt.push_str(&suffix);
         prompt
     }
 
@@ -3773,6 +3757,64 @@ statement with no lookup behind it must not be phrased like a fact. This \
 includes anything you inferred from the room's chatter.
 ";
 
+/// The values handed to the iterable behavior plugin, assembled once so the
+/// plugin path and the built-in fallback render from exactly the same inputs.
+#[derive(Debug)]
+struct ShellBehaviorContext {
+    persona: Option<String>,
+    self_check_digest: Option<String>,
+    plugin_hints: Vec<String>,
+}
+
+impl ShellBehaviorContext {
+    fn gather<H: AgentToolHost + ?Sized>(host: &H, soul_key: &str) -> Self {
+        let persona = (!soul_key.is_empty()).then(|| {
+            let overlay = host.agent_soul_overlay(soul_key);
+            cordis_runtime::soul::persona_or_default(overlay.as_deref()).to_string()
+        });
+        Self {
+            persona,
+            self_check_digest: host.agent_self_check_digest(),
+            plugin_hints: host.agent_plugin_hints(),
+        }
+    }
+
+    fn plugin_context(&self) -> Value {
+        json!({
+            "persona": self.persona.as_deref(),
+            "self_check_digest": self.self_check_digest.as_deref(),
+            "plugin_hints": self.plugin_hints.as_slice(),
+        })
+    }
+
+    fn builtin_suffix(&self) -> String {
+        let mut suffix = String::new();
+        if let Some(persona) = &self.persona {
+            suffix.push_str("\n\n--- Persona (per-user soul) ---\n\n");
+            suffix.push_str(PERSONA_DISCLAIMER);
+            suffix.push_str(persona);
+        }
+        suffix.push_str("\n\n--- Conduct (hard boundaries) ---\n\n");
+        suffix.push_str(CONDUCT_CONTRACT.trim_end());
+        // The bot's own failure record rides last: it is the most specific
+        // instruction in the prompt and the one most easily ignored if buried.
+        if let Some(digest) = &self.self_check_digest {
+            suffix.push_str("\n\n--- Your own failure record ---\n\n");
+            suffix.push_str(digest.trim_start_matches("--- Your own failure record ---\n\n"));
+        }
+        if !self.plugin_hints.is_empty() {
+            suffix.push_str("\n\n--- Plugin-specific instructions ---\n\n");
+            suffix.push_str(PLUGIN_HINT_SCOPE_RULE);
+            suffix.push_str("\n\n");
+            for hint in &self.plugin_hints {
+                suffix.push_str(hint);
+                suffix.push_str("\n\n");
+            }
+        }
+        suffix
+    }
+}
+
 /// The base prompt. `chat` selects the identity paragraph: a channel session is
 /// a participant in a room, not a REPL operator, and saying "you are a shell
 /// agent running inside the REPL" to a group chat made the bot answer like a
@@ -4224,10 +4266,17 @@ mod tests {
         /// `agent_self_check_digest` answer: the failure record a real host
         /// would fold into the system prompt.
         digest: Option<String>,
+        /// `agent_behavior_prompt` answer: `Some` simulates the behavior plugin;
+        /// `None` falls back to the built-in suffix.
+        behavior_prompt: Option<String>,
+        /// Simulate a broken behavior provider; the agent must fall back.
+        behavior_error: bool,
     }
 
     /// Reference host for backends that never consult soul/hints.
     static EMPTY_FAKE_HOST: FakeHost = FakeHost {
+        behavior_prompt: None,
+        behavior_error: false,
         persona: None,
         hints: Vec::new(),
         caller: None,
@@ -4507,6 +4556,15 @@ mod tests {
             self.hints.clone()
         }
 
+        fn agent_behavior_prompt(&self, _context: &Value) -> Result<Option<String>, RuntimeError> {
+            if self.behavior_error {
+                return Err(RuntimeError::InvalidArgument {
+                    message: "fake behavior provider failed".to_string(),
+                });
+            }
+            Ok(self.behavior_prompt.clone())
+        }
+
         fn agent_soul_overlay(&self, _soul_key: &str) -> Option<String> {
             self.persona.clone()
         }
@@ -4533,6 +4591,8 @@ mod tests {
     #[test]
     fn a_channel_session_gets_the_chat_identity() {
         let host = FakeHost {
+            behavior_prompt: None,
+            behavior_error: false,
             persona: Some("毒舌运维".to_string()),
             hints: Vec::new(),
             caller: None,
@@ -4559,6 +4619,74 @@ mod tests {
         assert!(shell.contains("running inside the cordis-runtime serve REPL"));
     }
 
+    fn behavior_fingerprint(text: &str) -> u64 {
+        let mut hash = 0xcbf2_9ce4_8422_2325u64;
+        for byte in text.bytes() {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        hash
+    }
+
+    /// The host's behavior provider overrides the built-in suffix.
+    #[test]
+    fn behavior_provider_suffix_replaces_the_builtin_suffix() {
+        let host = FakeHost {
+            behavior_prompt: Some("\n\n--- Behavior provider ---\n".to_string()),
+            ..FakeHost::default()
+        };
+        let backend = RuntimeShellAgentBackend {
+            host: &host,
+            session_id: "behavior-provider",
+            soul_key: "qq:group:1".to_string(),
+        };
+        let prompt = backend.system_prompt();
+        assert!(prompt.contains("You are a participant in this conversation"));
+        assert!(prompt.ends_with("\n\n--- Behavior provider ---\n"));
+        assert!(!prompt.contains("--- Conduct (hard boundaries) ---"));
+    }
+
+    /// A broken behavior provider must not break the agent; the kernel falls
+    /// back to its built-in suffix.
+    #[test]
+    fn behavior_provider_error_falls_back_to_builtin_suffix() {
+        let host = FakeHost {
+            behavior_error: true,
+            persona: Some("测试人格".to_string()),
+            hints: vec!["HINT-MARK".to_string()],
+            digest: Some("--- Your own failure record ---\n\n- 重复错误".to_string()),
+            ..FakeHost::default()
+        };
+        let backend = RuntimeShellAgentBackend {
+            host: &host,
+            session_id: "behavior-fallback",
+            soul_key: "qq:group:1".to_string(),
+        };
+        let prompt = backend.system_prompt();
+        assert!(prompt.contains("--- Persona (per-user soul) ---"));
+        assert!(prompt.contains("测试人格"));
+        assert!(prompt.contains("--- Conduct (hard boundaries) ---"));
+        assert!(prompt.contains("- 重复错误"));
+        assert!(prompt.contains("HINT-MARK"));
+    }
+
+    /// The built-in fallback and the behavior plugin share one golden suffix at
+    /// the M1 seam. If either side drifts, its own test fails.
+    #[test]
+    fn behavior_fallback_matches_the_m1_golden_suffix() {
+        let host = FakeHost {
+            persona: Some("测试人格".to_string()),
+            hints: vec!["第一段渠道提示".to_string(), "第二段渠道提示".to_string()],
+            digest: Some("--- Your own failure record ---\n\n- 重复错误：测试".to_string()),
+            ..FakeHost::default()
+        };
+        let context = ShellBehaviorContext::gather(&host, "qq:group:1");
+        assert_eq!(
+            behavior_fingerprint(&context.builtin_suffix()),
+            2_767_606_394_011_989_418
+        );
+    }
+
     /// A missing capability is work, not a refusal.
     ///
     /// The bot answered "邀请链接我点不了" when the invite carried no tool: the
@@ -4566,6 +4694,8 @@ mod tests {
     #[test]
     fn system_prompt_says_a_missing_tool_can_be_built() {
         let host = FakeHost {
+            behavior_prompt: None,
+            behavior_error: false,
             persona: None,
             hints: Vec::new(),
             caller: None,
@@ -4599,6 +4729,8 @@ mod tests {
     #[test]
     fn system_prompt_describes_the_working_tree_not_a_fake_commit() {
         let host = FakeHost {
+            behavior_prompt: None,
+            behavior_error: false,
             persona: None,
             hints: Vec::new(),
             caller: None,
@@ -4632,6 +4764,8 @@ mod tests {
     #[test]
     fn system_prompt_orders_persona_conduct_hints() {
         let host = FakeHost {
+            behavior_prompt: None,
+            behavior_error: false,
             persona: Some("毒舌运维".to_string()),
             hints: vec!["HINT-MARK".to_string()],
             caller: None,
@@ -4686,6 +4820,8 @@ mod tests {
     #[test]
     fn plugin_hints_are_scoped_to_their_own_channel() {
         let host = FakeHost {
+            behavior_prompt: None,
+            behavior_error: false,
             persona: None,
             hints: vec![
                 "CATALOG-MARK".to_string(),
@@ -4932,6 +5068,8 @@ mod tests {
         assert_eq!(spec.parameters["required"], json!(["iteration_id"]));
 
         let host = FakeHost {
+            behavior_prompt: None,
+            behavior_error: false,
             caller: None,
             ..FakeHost::default()
         };
@@ -4977,6 +5115,8 @@ mod tests {
     #[test]
     fn set_soul_rejects_group_non_admin() {
         let host = FakeHost {
+            behavior_prompt: None,
+            behavior_error: false,
             caller: caller(true, false),
             ..Default::default()
         };
@@ -4992,6 +5132,8 @@ mod tests {
     #[test]
     fn set_soul_allows_group_admin() {
         let host = FakeHost {
+            behavior_prompt: None,
+            behavior_error: false,
             caller: caller(true, true),
             ..Default::default()
         };
@@ -5003,6 +5145,8 @@ mod tests {
     #[test]
     fn set_soul_allows_private_member() {
         let host = FakeHost {
+            behavior_prompt: None,
+            behavior_error: false,
             caller: caller(false, false),
             ..Default::default()
         };
@@ -5872,6 +6016,8 @@ mod tests {
     #[test]
     fn a_session_can_inspect_its_tree_and_message_a_neighbour() {
         let host = FakeHost {
+            behavior_prompt: None,
+            behavior_error: false,
             persona: None,
             hints: Vec::new(),
             caller: None,
@@ -7299,6 +7445,8 @@ mod tests {
         let digest = cordis_runtime::image_cache::digest_hex(png);
         std::fs::write(media.join(&digest), png).expect("cache the image");
         let host = FakeHost {
+            behavior_prompt: None,
+            behavior_error: false,
             media_dir: media,
             ..FakeHost::default()
         };
@@ -7352,6 +7500,8 @@ mod tests {
         let digest = cordis_runtime::image_cache::digest_hex(png);
         std::fs::write(media.join(&digest), png).expect("cache the image");
         let host = FakeHost {
+            behavior_prompt: None,
+            behavior_error: false,
             media_dir: media,
             ..FakeHost::default()
         };
@@ -7385,6 +7535,8 @@ mod tests {
         let digest = cordis_runtime::image_cache::digest_hex(png);
         std::fs::write(media.join(format!("{digest}.png")), png).expect("cache the image");
         let host = FakeHost {
+            behavior_prompt: None,
+            behavior_error: false,
             media_dir: media,
             ..FakeHost::default()
         };
@@ -7795,6 +7947,8 @@ mod tests {
         let digest = cordis_runtime::image_cache::digest_hex(png);
         std::fs::write(media.join(&digest), png).expect("cache the image");
         let host = FakeHost {
+            behavior_prompt: None,
+            behavior_error: false,
             media_dir: media,
             ..FakeHost::default()
         };
@@ -8095,6 +8249,8 @@ mod tests {
     #[test]
     fn the_system_prompt_carries_the_failure_record_once() {
         let host = FakeHost {
+            behavior_prompt: None,
+            behavior_error: false,
             digest: Some("--- Your own failure record ---\n\n重复了 3 次空搜索。".to_string()),
             ..FakeHost::default()
         };
@@ -8783,6 +8939,8 @@ mod tests {
 
         let dir = tempfile::tempdir().expect("tempdir");
         let spilling = FakeHost {
+            behavior_prompt: None,
+            behavior_error: false,
             spill_path: Some(dir.path().join("spill.txt").display().to_string()),
             ..FakeHost::default()
         };
@@ -8798,6 +8956,8 @@ mod tests {
 
         // 路径长到连预览都装不下：`bound` 返回 None，退回内联截断。
         let tiny_preview = FakeHost {
+            behavior_prompt: None,
+            behavior_error: false,
             spill_path: Some("x".repeat(30_000)),
             ..FakeHost::default()
         };
@@ -8897,8 +9057,7 @@ mod tests {
     }
 
     fn capability_plugin(path: &str, nodes: Vec<CapabilityNode>) -> PluginCapabilities {
-        let agent_accessible_node_count =
-            nodes.iter().filter(|node| node.agent_accessible).count();
+        let agent_accessible_node_count = nodes.iter().filter(|node| node.agent_accessible).count();
         PluginCapabilities {
             path: path.to_string(),
             loaded: true,
@@ -8981,10 +9140,7 @@ mod tests {
         }
         fn capability_notice(&self, previous: Option<&CapabilityMemo>) -> Option<CapabilityNotice> {
             let capabilities = self.capabilities.lock().expect("capabilities");
-            cordis_runtime::capability_manifest::prepare_capability_notice(
-                &capabilities,
-                previous,
-            )
+            cordis_runtime::capability_manifest::prepare_capability_notice(&capabilities, previous)
         }
     }
 
@@ -9009,7 +9165,10 @@ mod tests {
         let err = backend
             .execute_tool("not_a_tool", json!({}), &mut Vec::new())
             .expect_err("the test backend has no tools");
-        assert_eq!(err.to_string(), "invalid argument: unexpected tool call: not_a_tool");
+        assert_eq!(
+            err.to_string(),
+            "invalid argument: unexpected tool call: not_a_tool"
+        );
     }
 
     #[test]
@@ -9203,7 +9362,11 @@ mod tests {
             Some(CapabilityNoticeKind::Full)
         );
         assert!(text.contains("vision: ocr_image, video_frames, shrink_image"));
-        assert!(session.history_value(0).expect("memory").to_string().contains("早前对话摘要"));
+        assert!(session
+            .history_value(0)
+            .expect("memory")
+            .to_string()
+            .contains("早前对话摘要"));
     }
 
     #[test]
